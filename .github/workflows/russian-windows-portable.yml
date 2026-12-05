@@ -1,0 +1,55 @@
+name: StampVector Windows Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - stamp-workflow
+
+permissions:
+  contents: read
+
+concurrency:
+  group: russian-portable-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-portable:
+    name: Build Windows x64 Portable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      RUSTUP_TOOLCHAIN: 1.99.1
+      CARGO_BUILD_JOBS: '2'
+      TARGET: x86_64-pc-windows-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Windows cross-build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 nsis zip
+      - name: Install locked Rust toolchain
+        run: rustup toolchain install 1.99.1 --profile minimal --target "$TARGET"
+      - name: Test OpenVector processing engine
+        working-directory: rust
+        run: cargo test --locked -p openvector --lib
+      - name: Build and stage OpenVector GUI
+        run: node tools/package-gui.mjs --target "$TARGET" stage
+      - name: Build verification CLI
+        working-directory: rust
+        run: cargo build --locked --release --target "$TARGET" -p openvector-cli
+      - name: Create Portable ZIP and installer
+        run: node tools/package-windows.mjs stage windows-packages
+      - name: Upload Windows packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: StampVector-Windows-x64
+          path: |
+            windows-packages/*-portable.zip
+            windows-packages/*-Setup.exe
+          if-no-files-found: error
+          retention-days: 30

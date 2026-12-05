@@ -1,0 +1,26 @@
+{
+  "name": "openvector-wasm",
+  "version": "0.1.0",
+  "description": "Trace images into SVG in a browser or worker with OpenVector.",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.mjs"
+    }
+  },
+  "files": ["index.mjs", "index.d.ts", "engine.mjs", "source.tar.gz", "*-licenses.txt", "rust-std-COPYRIGHT-library.html", "emscripten-LICENSE"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Microck/openvector.git",
+    "directory": "npm-wasm"
+  },
+  "homepage": "https://openvector.app",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  }
+}

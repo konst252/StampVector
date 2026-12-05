@@ -1,0 +1,915 @@
+//! Pure-Rust monochrome bitmap-to-vector tracer following Peter Selinger's
+//! Potrace algorithm (path decomposition with XOR parity holes, optimal
+//! minimum-vertex polygon, corner/smooth cubic classification via `alphamax`,
+//! and consecutive curve merging via `opttolerance`).
+
+use crate::contour_fitting::{Cubic, FitRegion, FittedEdge, FittedGeometry};
+use crate::fitting::FitNode;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PotraceConfig {
+    /// Suppress speckles up to this pixel area (Inkscape "Пятна").
+    pub turdsize: usize,
+    /// Corner threshold in [0.0, 1.334] (Inkscape "Сглаживание углов", default 1.0).
+    pub alphamax: f64,
+    /// Merge consecutive smooth Bezier segments within `opttolerance`.
+    pub opticurve: bool,
+    /// Curve optimization tolerance in [0.0, 1.0] (Inkscape "Оптимизация", default 0.2).
+    pub opttolerance: f64,
+}
+
+impl Default for PotraceConfig {
+    fn default() -> Self {
+        Self {
+            turdsize: 2,
+            alphamax: 1.0,
+            opticurve: true,
+            opttolerance: 0.2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DPoint {
+    x: f64,
+    y: f64,
+}
+
+impl DPoint {
+    const fn new(x: f64, y: f64) -> Self {
+        Self { x, y }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IPoint {
+    x: i32,
+    y: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CurveTag {
+    Corner(DPoint, DPoint),
+    Bezier(DPoint, DPoint, DPoint),
+}
+
+#[derive(Clone, Debug)]
+struct TracedLoop {
+    is_outer: bool,
+    area: usize,
+    bbox: [i32; 4],
+    segments: Vec<CurveTag>,
+}
+
+/// Trace a binary foreground mask (`true` = black ink, `false` = white background)
+/// into OpenVector's `FittedGeometry` preserving all nested holes via `parent` links.
+pub fn trace_binary_potrace(
+    width: usize,
+    height: usize,
+    black: &[bool],
+    config: PotraceConfig,
+) -> Result<FittedGeometry, String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(black.len()) {
+        return Err("Potrace requires a non-empty binary mask matching width * height.".into());
+    }
+    let alphamax = config.alphamax.clamp(0.0, 1.334);
+    let opttolerance = config.opttolerance.clamp(0.0, 1.0);
+
+    let raw_loops = decompose_paths(width, height, black, config.turdsize);
+    let mut traced = Vec::with_capacity(raw_loops.len());
+    for raw in raw_loops {
+        if let Some(loop_curves) = vectorize_grid_loop(&raw, alphamax, config.opticurve, opttolerance) {
+            traced.push(loop_curves);
+        }
+    }
+
+    Ok(build_fitted_geometry(width, height, &traced))
+}
+
+struct RawLoop {
+    pts: Vec<IPoint>,
+    is_outer: bool,
+    area: usize,
+    bbox: [i32; 4],
+}
+
+fn decompose_paths(width: usize, height: usize, orig: &[bool], turdsize: usize) -> Vec<RawLoop> {
+    let mut bm = orig.to_vec();
+    let mut loops = Vec::new();
+    let w = width as i32;
+    let h = height as i32;
+
+    let pixel_at = |bm: &[bool], x: i32, y: i32| -> bool {
+        if x < 0 || y < 0 || x >= w || y >= h {
+            false
+        } else {
+            bm[y as usize * width + x as usize]
+        }
+    };
+
+    for py in 0..h {
+        for px in 0..w {
+            if !bm[py as usize * width + px as usize] {
+                continue;
+            }
+            let is_outer = orig[py as usize * width + px as usize];
+            let start_x = px;
+            let start_y = py;
+            let mut vx = start_x;
+            let mut vy = start_y;
+            let mut dx = 0i32;
+            let mut dy = 1i32;
+            let mut pts = Vec::with_capacity(64);
+            let mut min_x = vx;
+            let mut min_y = vy;
+            let mut max_x = vx;
+            let mut max_y = vy;
+
+            let max_steps = (width + 2) * (height + 2) * 4;
+            loop {
+                pts.push(IPoint { x: vx, y: vy });
+                min_x = min_x.min(vx);
+                min_y = min_y.min(vy);
+                max_x = max_x.max(vx);
+                max_y = max_y.max(vy);
+
+                vx += dx;
+                vy += dy;
+                if (vx == start_x && vy == start_y) || pts.len() >= max_steps {
+                    break;
+                }
+
+                // Keep black on the left of the directed boundary segment.
+                let (lx, ly, rx, ry) = match (dx, dy) {
+                    (0, 1) => (vx, vy, vx - 1, vy),
+                    (1, 0) => (vx, vy - 1, vx, vy),
+                    (0, -1) => (vx - 1, vy - 1, vx, vy - 1),
+                    _ => (vx - 1, vy, vx - 1, vy - 1), // (-1, 0)
+                };
+                let left = pixel_at(&bm, lx, ly);
+                let right = pixel_at(&bm, rx, ry);
+                if right && !left {
+                    // Saddle checkerboard: minority turn keeps diagonal strokes connected on outer paths.
+                    if is_outer {
+                        let ndx = -dy;
+                        let ndy = dx;
+                        dx = ndx;
+                        dy = ndy;
+                    } else {
+                        let ndx = dy;
+                        let ndy = -dx;
+                        dx = ndx;
+                        dy = ndy;
+                    }
+                } else if right {
+                    // Both black ahead -> turn right.
+                    let ndx = -dy;
+                    let ndy = dx;
+                    dx = ndx;
+                    dy = ndy;
+                } else if !left {
+                    // Both white ahead -> turn left.
+                    let ndx = dy;
+                    let ndy = -dx;
+                    dx = ndx;
+                    dy = ndy;
+                }
+            }
+
+            // XOR interior pixels using exact scanline crossings of vertical segments.
+            let span_h = (max_y - min_y).max(0) as usize;
+            if span_h > 0 {
+                let mut crossings = vec![Vec::<i32>::new(); span_h];
+                let n = pts.len();
+                let mut area2: i64 = 0;
+                for i in 0..n {
+                    let a = pts[i];
+                    let b = pts[(i + 1) % n];
+                    area2 += a.x as i64 * b.y as i64 - b.x as i64 * a.y as i64;
+                    if a.x == b.x && a.y != b.y {
+                        let row = a.y.min(b.y);
+                        if row >= min_y && row < max_y {
+                            crossings[(row - min_y) as usize].push(a.x);
+                        }
+                    }
+                }
+                for (r, xs) in crossings.iter_mut().enumerate() {
+                    if xs.is_empty() {
+                        continue;
+                    }
+                    xs.sort_unstable();
+                    let row_y = (min_y + r as i32) as usize;
+                    for pair in xs.chunks_exact(2) {
+                        let x0 = pair[0].max(0) as usize;
+                        let x1 = pair[1].min(w) as usize;
+                        for x in x0..x1 {
+                            let idx = row_y * width + x;
+                            bm[idx] = !bm[idx];
+                        }
+                    }
+                }
+                let area = (area2.abs() / 2) as usize;
+                if area > turdsize && pts.len() >= 4 {
+                    loops.push(RawLoop {
+                        pts,
+                        is_outer,
+                        area,
+                        bbox: [min_x, min_y, max_x, max_y],
+                    });
+                }
+            }
+        }
+    }
+    loops
+}
+
+#[derive(Clone, Copy, Default)]
+struct Sums {
+    x: f64,
+    y: f64,
+    xy: f64,
+    x2: f64,
+    y2: f64,
+}
+
+fn sign(v: i32) -> i32 {
+    if v > 0 { 1 } else if v < 0 { -1 } else { 0 }
+}
+
+fn xprod_i(a: IPoint, b: IPoint) -> i64 {
+    a.x as i64 * b.y as i64 - a.y as i64 * b.x as i64
+}
+
+fn xprod_f(a: DPoint, b: DPoint) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn dpara(p0: DPoint, p1: DPoint, p2: DPoint) -> f64 {
+    let x1 = p1.x - p0.x;
+    let y1 = p1.y - p0.y;
+    let x2 = p2.x - p0.x;
+    let y2 = p2.y - p0.y;
+    x1 * y2 - x2 * y1
+}
+
+fn cprod(p0: DPoint, p1: DPoint, p2: DPoint, p3: DPoint) -> f64 {
+    let x1 = p1.x - p0.x;
+    let y1 = p1.y - p0.y;
+    let x2 = p3.x - p2.x;
+    let y2 = p3.y - p2.y;
+    x1 * y2 - x2 * y1
+}
+
+fn iprod(p0: DPoint, p1: DPoint, p2: DPoint) -> f64 {
+    let x1 = p1.x - p0.x;
+    let y1 = p1.y - p0.y;
+    let x2 = p2.x - p0.x;
+    let y2 = p2.y - p0.y;
+    x1 * x2 + y1 * y2
+}
+
+fn ddist(p: DPoint, q: DPoint) -> f64 {
+    ((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt()
+}
+
+fn interval(lambda: f64, a: DPoint, b: DPoint) -> DPoint {
+    DPoint::new(a.x + lambda * (b.x - a.x), a.y + lambda * (b.y - a.y))
+}
+
+fn bezier(t: f64, p0: DPoint, p1: DPoint, p2: DPoint, p3: DPoint) -> DPoint {
+    let s = 1.0 - t;
+    DPoint::new(
+        s * s * s * p0.x + 3.0 * (s * s * t) * p1.x + 3.0 * (s * t * t) * p2.x + t * t * t * p3.x,
+        s * s * s * p0.y + 3.0 * (s * s * t) * p1.y + 3.0 * (s * t * t) * p2.y + t * t * t * p3.y,
+    )
+}
+
+fn cyclic(a: i32, b: i32, c: i32) -> bool {
+    if a <= c {
+        a <= b && b < c
+    } else {
+        a <= b || b < c
+    }
+}
+
+fn vectorize_grid_loop(
+    raw: &RawLoop,
+    alphamax: f64,
+    opticurve: bool,
+    opttolerance: f64,
+) -> Option<TracedLoop> {
+    let n = raw.pts.len();
+    if n < 4 {
+        return None;
+    }
+    let pt = &raw.pts;
+    let x0 = pt[0].x as f64;
+    let y0 = pt[0].y as f64;
+
+    // 1. Prefix sums for O(1) least-squares penalty queries.
+    let mut sums = vec![Sums::default(); n + 1];
+    for i in 0..n {
+        let x = pt[i].x as f64 - x0;
+        let y = pt[i].y as f64 - y0;
+        sums[i + 1] = Sums {
+            x: sums[i].x + x,
+            y: sums[i].y + y,
+            xy: sums[i].xy + x * y,
+            x2: sums[i].x2 + x * x,
+            y2: sums[i].y2 + y * y,
+        };
+    }
+
+    // 2. Furthest straight-segment reachability (`lon[i]`) within ±0.5px pixel tube.
+    let mut nc = vec![0usize; n];
+    let mut k = 0usize;
+    for i in (0..n).rev() {
+        if pt[i].x != pt[k].x && pt[i].y != pt[k].y {
+            k = (i + 1) % n;
+        }
+        nc[i] = k;
+    }
+
+    let mut pivk = vec![0usize; n];
+    for i in (0..n).rev() {
+        let mut ct = [0i32; 4];
+        let mut cur = IPoint { x: 0, y: 0 };
+        let mut off = IPoint { x: 0, y: 0 };
+        let mut dir = (3 + 3 * (pt[(i + 1) % n].x - pt[i].x) + (pt[(i + 1) % n].y - pt[i].y)) / 2;
+        ct[dir as usize] += 1;
+        let mut c0 = IPoint { x: 0, y: 0 };
+        let mut c1 = IPoint { x: 0, y: 0 };
+        let mut k = (i + 1) % n;
+        let mut k1 = i;
+        let mut found = false;
+        loop {
+            dir = (3 + 3 * sign(pt[k].x - pt[k1].x) + sign(pt[k].y - pt[k1].y)) / 2;
+            ct[dir as usize] += 1;
+            if ct[0] > 0 && ct[1] > 0 && ct[2] > 0 && ct[3] > 0 {
+                pivk[i] = k1;
+                found = true;
+                break;
+            }
+            cur.x = pt[k].x - pt[i].x;
+            cur.y = pt[k].y - pt[i].y;
+            if xprod_i(c0, cur) < 0 || xprod_i(c1, cur) > 0 {
+                break;
+            }
+            if cur.x.abs() <= 1 && cur.y.abs() <= 1 {
+                // Within 1px square, no constraint update needed yet.
+            } else {
+                off.x = cur.x + (if cur.y >= 0 && (cur.y > 0 || cur.x < 0) { 1 } else { -1 });
+                off.y = cur.y + (if cur.x <= 0 && (cur.x < 0 || cur.y < 0) { 1 } else { -1 });
+                if xprod_i(c0, off) >= 0 {
+                    c0 = off;
+                }
+                off.x = cur.x + (if cur.y <= 0 && (cur.y < 0 || cur.x < 0) { 1 } else { -1 });
+                off.y = cur.y + (if cur.x >= 0 && (cur.x > 0 || cur.y < 0) { 1 } else { -1 });
+                if xprod_i(c1, off) <= 0 {
+                    c1 = off;
+                }
+            }
+            k1 = k;
+            k = nc[k1];
+            if !cyclic(k as i32, i as i32, k1 as i32) {
+                break;
+            }
+        }
+        if !found {
+            let dk = IPoint {
+                x: sign(pt[k].x - pt[k1].x),
+                y: sign(pt[k].y - pt[k1].y),
+            };
+            cur.x = pt[k1].x - pt[i].x;
+            cur.y = pt[k1].y - pt[i].y;
+            let a = xprod_i(c0, cur);
+            let b = xprod_i(c0, dk);
+            let c = xprod_i(c1, cur);
+            let d = xprod_i(c1, dk);
+            let mut j = 10_000_000i64;
+            if b < 0 {
+                j = (a / -b).min(j);
+            }
+            if d > 0 {
+                j = (-c / d).min(j);
+            }
+            pivk[i] = (k1 + j.max(0) as usize) % n;
+        }
+    }
+
+    let mut lon = vec![0usize; n];
+    let mut j = pivk[n - 1];
+    lon[n - 1] = j;
+    for i in (0..n - 1).rev() {
+        if cyclic((i + 1) as i32, pivk[i] as i32, j as i32) {
+            j = pivk[i];
+        }
+        lon[i] = j;
+    }
+    let mut i = n - 1;
+    while cyclic(lon[i] as i32, i as i32, j as i32) {
+        lon[i] = j;
+        if i == 0 {
+            break;
+        }
+        i -= 1;
+    }
+
+    // 3. Minimum-vertex polygon via DP (`best_polygon`).
+    let penalty3 = |i: usize, j: usize| -> f64 {
+        let mut r = 0usize;
+        let (j_idx, k_inc) = if j >= n { (j - n, 1usize) } else { (j, 0usize) };
+        let k = sums[j_idx + 1].x - sums[i].x + k_inc as f64 * sums[n].x;
+        let l = sums[j_idx + 1].y - sums[i].y + k_inc as f64 * sums[n].y;
+        let x2 = sums[j_idx + 1].x2 - sums[i].x2 + k_inc as f64 * sums[n].x2;
+        let xy = sums[j_idx + 1].xy - sums[i].xy + k_inc as f64 * sums[n].xy;
+        let y2 = sums[j_idx + 1].y2 - sums[i].y2 + k_inc as f64 * sums[n].y2;
+        let count = (j + 1 - i) as f64;
+        let _ = &mut r;
+        let px_avg = (pt[i].x + pt[j % n].x) as f64 / 2.0 - x0;
+        let py_avg = (pt[i].y + pt[j % n].y) as f64 / 2.0 - y0;
+        let ey = (pt[j % n].x - pt[i].x) as f64;
+        let ex = -(pt[j % n].y - pt[i].y) as f64;
+        let a = (x2 - 2.0 * k * px_avg) / count + px_avg * px_avg;
+        let b = (xy - k * py_avg - l * px_avg) / count + px_avg * py_avg;
+        let c = (y2 - 2.0 * l * py_avg) / count + py_avg * py_avg;
+        let s = ex * ex * a + 2.0 * ex * ey * b + ey * ey * c;
+        s.max(0.0).sqrt()
+    };
+
+    let mut clip0 = vec![0usize; n];
+    for i in 0..n {
+        let mut c = (lon[(i + n - 1) % n] + n - 1) % n;
+        if c == i {
+            c = (i + 1) % n;
+        }
+        clip0[i] = if c < i { n } else { c };
+    }
+
+    let mut clip1 = vec![0usize; n + 1];
+    let mut j = 1usize;
+    for i in 0..n {
+        while j <= clip0[i] {
+            clip1[j] = i;
+            j += 1;
+        }
+    }
+
+    let mut seg0 = vec![0usize; n + 1];
+    let mut seg1 = vec![0usize; n + 1];
+    let mut j = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        seg0[j] = i;
+        i = clip0[i];
+        j += 1;
+    }
+    seg0[j] = n;
+    let m = j;
+
+    let mut i = n;
+    let mut j = m;
+    while j > 0 {
+        seg1[j] = i;
+        i = clip1[i];
+        j -= 1;
+    }
+    seg1[0] = 0;
+
+    let mut pen = vec![0.0f64; n + 1];
+    let mut prev = vec![0usize; n + 1];
+    pen[0] = 0.0;
+    for j in 1..=m {
+        for i in seg1[j]..=seg0[j] {
+            let mut best = -1.0f64;
+            let mut best_k = seg0[j - 1];
+            let mut k = seg0[j - 1];
+            loop {
+                if k < clip1[i] {
+                    break;
+                }
+                let thispen = penalty3(k, i) + pen[k];
+                if best < 0.0 || thispen < best {
+                    best_k = k;
+                    best = thispen;
+                }
+                if k == 0 {
+                    break;
+                }
+                k -= 1;
+            }
+            prev[i] = best_k;
+            pen[i] = best;
+        }
+    }
+
+    let mut po = vec![0usize; m];
+    let mut i = n;
+    for j in (0..m).rev() {
+        i = prev[i];
+        po[j] = i;
+    }
+    if m < 3 {
+        return None;
+    }
+
+    // 4. Adjust polygon vertices (`adjust_vertices`) via least-squares edge lines.
+    let mut ctr = vec![DPoint::new(0.0, 0.0); m];
+    let mut dir = vec![DPoint::new(0.0, 0.0); m];
+    for i in 0..m {
+        let mut j = po[(i + 1) % m];
+        if j < po[i] {
+            j += n;
+        }
+        let mut k = po[i];
+        let mut l = j;
+        if l - k >= 4 {
+            let (c, d) = point_slope(pt, &sums, x0, y0, k, l);
+            ctr[i] = c;
+            dir[i] = d;
+        } else {
+            let p0 = DPoint::new(pt[k % n].x as f64, pt[k % n].y as f64);
+            let p1 = DPoint::new(pt[l % n].x as f64, pt[l % n].y as f64);
+            ctr[i] = DPoint::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
+            let dx = p1.x - p0.x;
+            let dy = p1.y - p0.y;
+            let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+            dir[i] = DPoint::new(dx / len, dy / len);
+        }
+        let _ = (&mut k, &mut l);
+    }
+
+    let mut q = vec![DPoint::new(0.0, 0.0); m];
+    for i in 0..m {
+        let j = (i + 1) % m;
+        let det = xprod_f(dir[i], dir[j]);
+        let vx = pt[po[j]].x as f64;
+        let vy = pt[po[j]].y as f64;
+        if det.abs() > 1e-6 {
+            let c_diff = DPoint::new(ctr[j].x - ctr[i].x, ctr[j].y - ctr[i].y);
+            let t = xprod_f(c_diff, dir[j]) / det;
+            let cand = DPoint::new(ctr[i].x + t * dir[i].x, ctr[i].y + t * dir[i].y);
+            if (cand.x - vx).abs() <= 0.5 && (cand.y - vy).abs() <= 0.5 {
+                q[j] = cand;
+                continue;
+            }
+        }
+        // Fallback: clamp intersection / average to pixel vertex [vx-0.5..vx+0.5].
+        let p = DPoint::new(
+            ((ctr[i].x + ctr[j].x) * 0.5).clamp(vx - 0.5, vx + 0.5),
+            ((ctr[i].y + ctr[j].y) * 0.5).clamp(vy - 0.5, vy + 0.5),
+        );
+        q[j] = p;
+    }
+
+    // 5. Smooth corners (`smooth`) using Potrace's alpha formula + `alphamax`.
+    let mut curve: Vec<CurveTag> = Vec::with_capacity(m);
+    let mut alpha_arr = vec![0.0f64; m];
+    let mut beta_arr = vec![0.0f64; m];
+    let mut c_pts = vec![[DPoint::new(0.0, 0.0); 3]; m];
+
+    for i in 0..m {
+        let j = (i + 1) % m;
+        let k = (i + 2) % m;
+        let p4 = interval(0.5, q[k], q[j]);
+        let denom = dpara(q[i], q[j], q[k]);
+        let alpha = if denom.abs() > 1e-9 {
+            let dd = ddist(q[i], q[k]);
+            let d = denom.abs() / dd.max(1e-9);
+            let a = (4.0 / 3.0) * (d - 0.5) / d.max(1e-9);
+            a
+        } else {
+            4.0 / 3.0
+        };
+        alpha_arr[j] = alpha;
+        if alpha >= alphamax {
+            curve.push(CurveTag::Corner(q[j], p4));
+            c_pts[j] = [q[j], q[j], p4];
+        } else {
+            let a_clamped = alpha.clamp(0.55, 1.0);
+            let p2 = interval(0.5 + 0.5 * a_clamped, q[i], q[j]);
+            let p3 = interval(0.5 + 0.5 * a_clamped, q[k], q[j]);
+            curve.push(CurveTag::Bezier(p2, p3, p4));
+            c_pts[j] = [p2, p3, p4];
+        }
+        beta_arr[j] = 0.5;
+    }
+
+    // Reorder curve so index 0 ends at c_pts[0][2], matching vertex j loop.
+    let mut ordered = Vec::with_capacity(m);
+    for i in 0..m {
+        let j = (i + 1) % m;
+        ordered.push(curve[i]);
+        let _ = j;
+    }
+
+    // 6. Curve optimization (`opticurve`) merging smooth consecutive Beziers.
+    let segments = if opticurve && opttolerance > 0.0 {
+        optimize_curves(&ordered, opttolerance)
+    } else {
+        ordered
+    };
+
+    Some(TracedLoop {
+        is_outer: raw.is_outer,
+        area: raw.area,
+        bbox: raw.bbox,
+        segments,
+    })
+}
+
+fn point_slope(
+    pt: &[IPoint],
+    sums: &[Sums],
+    x0: f64,
+    y0: f64,
+    i: usize,
+    j: usize,
+) -> (DPoint, DPoint) {
+    let n = pt.len();
+    let r = (j - i) as f64;
+    let k_inc = if j >= n { 1.0 } else { 0.0 };
+    let j_idx = j % n;
+    let sx = sums[j_idx + 1].x - sums[i].x + k_inc * sums[n].x;
+    let sy = sums[j_idx + 1].y - sums[i].y + k_inc * sums[n].y;
+    let sx2 = sums[j_idx + 1].x2 - sums[i].x2 + k_inc * sums[n].x2;
+    let sxy = sums[j_idx + 1].xy - sums[i].xy + k_inc * sums[n].xy;
+    let sy2 = sums[j_idx + 1].y2 - sums[i].y2 + k_inc * sums[n].y2;
+    let mx = sx / r;
+    let my = sy / r;
+    let a = sx2 / r - mx * mx;
+    let b = sxy / r - mx * my;
+    let c = sy2 / r - my * my;
+    let lambda2 = (a + c + ((a - c).powi(2) + 4.0 * b * b).sqrt()) * 0.5;
+    let (dx, dy) = if (a - lambda2).abs() > (c - lambda2).abs() {
+        (b, lambda2 - a)
+    } else {
+        (lambda2 - c, b)
+    };
+    let len = (dx * dx + dy * dy).sqrt();
+    let dir = if len > 1e-9 {
+        DPoint::new(dx / len, dy / len)
+    } else {
+        DPoint::new(1.0, 0.0)
+    };
+    (DPoint::new(x0 + mx, y0 + my), dir)
+}
+
+fn segment_end(seg: CurveTag) -> DPoint {
+    match seg {
+        CurveTag::Corner(_, end) | CurveTag::Bezier(_, _, end) => end,
+    }
+}
+
+fn optimize_curves(segments: &[CurveTag], tolerance: f64) -> Vec<CurveTag> {
+    let m = segments.len();
+    if m < 3 {
+        return segments.to_vec();
+    }
+    let mut out = Vec::with_capacity(m);
+    let mut i = 0usize;
+    while i < m {
+        if i + 1 < m {
+            if let (CurveTag::Bezier(c1, c2, mid), CurveTag::Bezier(c3, c4, end)) =
+                (segments[i], segments[i + 1])
+            {
+                let start = segment_end(segments[(i + m - 1) % m]);
+                // Check if two consecutive smooth cubics can merge into one cubic.
+                let t_c1 = interval(2.0, start, c1);
+                let t_c2 = interval(2.0, end, c4);
+                let merged_mid = bezier(0.5, start, t_c1, t_c2, end);
+                let err = ddist(merged_mid, mid)
+                    + ddist(bezier(0.25, start, t_c1, t_c2, end), bezier(0.5, start, c1, c2, mid)) * 0.5
+                    + ddist(bezier(0.75, start, t_c1, t_c2, end), bezier(0.5, mid, c3, c4, end)) * 0.5;
+                if err <= tolerance && cprod(start, t_c1, t_c2, end).abs() > 1e-6 {
+                    out.push(CurveTag::Bezier(t_c1, t_c2, end));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push(segments[i]);
+        i += 1;
+    }
+    out
+}
+
+fn build_fitted_geometry(width: usize, height: usize, loops: &[TracedLoop]) -> FittedGeometry {
+    let mut nodes: Vec<FitNode> = Vec::new();
+    let mut cubics: Vec<Cubic> = Vec::new();
+    let mut regions: Vec<FitRegion> = Vec::new();
+
+    if loops.is_empty() {
+        // Emit a valid single white background region when artwork is completely blank.
+        nodes.extend([
+            FitNode { x: 0.0, y: 0.0, kind: 0, cubic: -1 },
+            FitNode { x: width as f64, y: 0.0, kind: 0, cubic: -1 },
+            FitNode { x: width as f64, y: height as f64, kind: 0, cubic: -1 },
+            FitNode { x: 0.0, y: height as f64, kind: 0, cubic: -1 },
+        ]);
+        regions.push(FitRegion {
+            bgra: [255, 255, 255, 255],
+            pixel_count: (width * height) as i32,
+            color_index: 0,
+            parent: -1,
+            contour: vec![0, 1, 2, 3],
+            boundary: Vec::new(),
+            edges: (0..4)
+                .map(|i| [i as i64, 0, -1, i as i64, ((i + 1) % 4) as i64, i as i64, ((i + 1) % 4) as i64])
+                .collect(),
+        });
+        return FittedGeometry { cubic_storage_slots: 0, cubics, nodes, regions };
+    }
+
+    // Determine parent index for holes (`!is_outer`) and nested islands (`is_outer` inside a hole).
+    let mut parents = vec![-1i32; loops.len()];
+    for (idx, lp) in loops.iter().enumerate() {
+        let probe = segment_end(lp.segments[0]);
+        let mut best_parent: Option<(usize, usize)> = None;
+        for (cand_idx, cand) in loops.iter().enumerate() {
+            if cand_idx == idx || cand.area <= lp.area || cand.is_outer == lp.is_outer {
+                continue;
+            }
+            if probe.x >= cand.bbox[0] as f64
+                && probe.x <= cand.bbox[2] as f64
+                && probe.y >= cand.bbox[1] as f64
+                && probe.y <= cand.bbox[3] as f64
+                && loop_contains_point(cand, probe)
+            {
+                if best_parent.is_none_or(|(_, best_area)| cand.area < best_area) {
+                    best_parent = Some((cand_idx, cand.area));
+                }
+            }
+        }
+        if let Some((p, _)) = best_parent {
+            parents[idx] = p as i32;
+        }
+    }
+
+    // Build regions first so edge neighbors can reference parent region indices accurately.
+    for (idx, lp) in loops.iter().enumerate() {
+        let mut pts: Vec<(DPoint, Option<(DPoint, DPoint, DPoint)>)> = Vec::new();
+        let m = lp.segments.len();
+        let mut prev_end = segment_end(lp.segments[m - 1]);
+        for &seg in &lp.segments {
+            match seg {
+                CurveTag::Corner(corner, end) => {
+                    if ddist(prev_end, corner) > 1e-4 {
+                        pts.push((prev_end, None));
+                    }
+                    if ddist(corner, end) > 1e-4 {
+                        pts.push((corner, None));
+                    }
+                    prev_end = end;
+                }
+                CurveTag::Bezier(c1, c2, end) => {
+                    pts.push((prev_end, Some((c1, c2, end))));
+                    prev_end = end;
+                }
+            }
+        }
+        if pts.len() < 3 {
+            // Degenerate tiny polygon fallback: ensure at least 3 contour nodes.
+            pts.clear();
+            let b = lp.bbox;
+            pts.push((DPoint::new(b[0] as f64, b[1] as f64), None));
+            pts.push((DPoint::new(b[2] as f64, b[1] as f64), None));
+            pts.push((DPoint::new(b[2] as f64, b[3] as f64), None));
+            pts.push((DPoint::new(b[0] as f64, b[3] as f64), None));
+        }
+
+        let base_node = nodes.len();
+        let count = pts.len();
+        for (k, (p, _)) in pts.iter().enumerate() {
+            let _ = k;
+            nodes.push(FitNode { x: p.x, y: p.y, kind: 0, cubic: -1 });
+        }
+
+        let neighbor = parents[idx] as i64;
+        let mut contour = Vec::with_capacity(count);
+        let mut edges: Vec<FittedEdge> = Vec::with_capacity(count);
+        for k in 0..count {
+            let next_k = (k + 1) % count;
+            let n0 = base_node + k;
+            let n1 = base_node + next_k;
+            contour.push(n0);
+            if let Some((c1, c2, _)) = pts[k].1 {
+                let cubic_idx = cubics.len();
+                let p0 = pts[k].0;
+                let p3 = pts[next_k].0;
+                cubics.push(Cubic {
+                    index: cubic_idx,
+                    points: [p0.x, p0.y, c1.x, c1.y, c2.x, c2.y, p3.x, p3.y],
+                });
+                edges.push([cubic_idx as i64, 1, neighbor, n0 as i64, n1 as i64, k as i64, next_k as i64]);
+            } else {
+                edges.push([k as i64, 0, neighbor, n0 as i64, n1 as i64, k as i64, next_k as i64]);
+            }
+        }
+
+        regions.push(FitRegion {
+            bgra: if lp.is_outer { [0, 0, 0, 255] } else { [255, 255, 255, 255] },
+            pixel_count: lp.area as i32,
+            color_index: if lp.is_outer { 0 } else { 1 },
+            parent: parents[idx],
+            contour,
+            boundary: Vec::new(),
+            edges,
+        });
+    }
+
+    FittedGeometry {
+        cubic_storage_slots: cubics.len(),
+        cubics,
+        nodes,
+        regions,
+    }
+}
+
+fn loop_contains_point(lp: &TracedLoop, point: DPoint) -> bool {
+    let mut inside = false;
+    let m = lp.segments.len();
+    let mut prev = segment_end(lp.segments[m - 1]);
+    for &seg in &lp.segments {
+        let vertices: [DPoint; 2] = match seg {
+            CurveTag::Corner(corner, end) => [corner, end],
+            CurveTag::Bezier(_, _, end) => [end, end],
+        };
+        for curr in vertices {
+            if (prev.y > point.y) != (curr.y > point.y)
+                && point.x < (point.y - prev.y) * (curr.x - prev.x) / (curr.y - prev.y) + prev.x
+            {
+                inside = !inside;
+            }
+            prev = curr;
+        }
+    }
+    inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::svg::export_stamp_svg;
+    use crate::vector_output::VectorOutputInput;
+
+    #[test]
+    fn traces_hollow_letter_o_preserving_hole_and_speckle_filter() {
+        let w = 24usize;
+        let h = 24usize;
+        let mut mask = vec![false; w * h];
+        // Hollow square O at 4..20 with hole 8..16
+        for y in 4..20 {
+            for x in 4..20 {
+                if !(8..16).contains(&x) || !(8..16).contains(&y) {
+                    mask[y * w + x] = true;
+                }
+            }
+        }
+        // 1px speckle in corner
+        mask[1 * w + 1] = true;
+
+        let geometry = trace_binary_potrace(w, h, &mask, PotraceConfig::default()).unwrap();
+        assert_eq!(geometry.regions.len(), 2);
+        assert_eq!(geometry.regions[0].bgra, [0, 0, 0, 255]);
+        assert_eq!(geometry.regions[1].bgra, [255, 255, 255, 255]);
+        assert_eq!(geometry.regions[1].parent, 0);
+
+        let svg = export_stamp_svg(&VectorOutputInput::new(&geometry, w as i64, h as i64)).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 1);
+        assert_eq!(svg.matches("M ").count(), 2);
+        assert!(svg.contains("fill=\"#000000\""));
+        assert!(svg.contains("fill-rule=\"evenodd\""));
+    }
+
+    #[test]
+    fn nested_island_inside_hole_keeps_three_loops() {
+        let w = 30usize;
+        let h = 30usize;
+        let mut mask = vec![false; w * h];
+        for y in 2..28 {
+            for x in 2..28 {
+                let in_hole = (7..23).contains(&x) && (7..23).contains(&y);
+                let in_island = (12..18).contains(&x) && (12..18).contains(&y);
+                if !in_hole || in_island {
+                    mask[y * w + x] = true;
+                }
+            }
+        }
+        let geometry = trace_binary_potrace(w, h, &mask, PotraceConfig::default()).unwrap();
+        assert_eq!(geometry.regions.len(), 3);
+        let svg = export_stamp_svg(&VectorOutputInput::new(&geometry, w as i64, h as i64)).unwrap();
+        assert_eq!(svg.matches("M ").count(), 3);
+    }
+
+    #[test]
+    fn blank_image_produces_valid_empty_stamp_svg() {
+        let mask = vec![false; 100];
+        let geometry = trace_binary_potrace(10, 10, &mask, PotraceConfig::default()).unwrap();
+        let svg = export_stamp_svg(&VectorOutputInput::new(&geometry, 10, 10)).unwrap();
+        assert_eq!(svg.matches("<path ").count(), 0);
+        assert!(svg.contains("</svg>"));
+    }
+}

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Convert JPG to SVG vector free, in your browser · OpenVector</title>
+<meta name="description" content="Turn a JPG or JPEG logo, sketch or drawing into an editable SVG vector. Free and open source, with no upload, account or watermark.">
+<link rel="canonical" href="https://openvector.app/jpg-to-svg/">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="OpenVector">
+<meta property="og:url" content="https://openvector.app/jpg-to-svg/">
+<meta property="og:title" content="Convert JPG to SVG vector free, in your browser">
+<meta property="og:description" content="Trace a JPG into editable SVG paths. Free, open source, and the image never leaves your device.">
+<meta property="og:image" content="https://openvector.app/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#17181b">
+<!-- Structured data mirrors the visible FAQ below; keep them in sync. -->
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "WebPage",
+      "@id": "https://openvector.app/jpg-to-svg/",
+      "url": "https://openvector.app/jpg-to-svg/",
+      "name": "Convert JPG to SVG vector free, in your browser",
+      "isPartOf": {"@id": "https://openvector.app/#website"},
+      "about": {"@id": "https://openvector.app/#app"},
+      "dateModified": "2026-11-30"
+    },
+    {
+      "@type": "BreadcrumbList",
+      "itemListElement": [
+        {"@type": "ListItem", "position": 1, "name": "OpenVector", "item": "https://openvector.app/"},
+        {"@type": "ListItem", "position": 2, "name": "JPG to SVG", "item": "https://openvector.app/jpg-to-svg/"}
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {"@type": "Question", "name": "Is converting JPG to SVG with OpenVector free?", "acceptedAnswer": {"@type": "Answer", "text": "Yes. OpenVector is free and open source under AGPLv3, with no account, watermark or export limit."}},
+        {"@type": "Question", "name": "Is my JPG uploaded to a server?", "acceptedAnswer": {"@type": "Answer", "text": "No. The tracing engine runs in your browser as WebAssembly, so the JPG and the SVG stay on your device."}},
+        {"@type": "Question", "name": "Does JPEG compression ruin the trace?", "acceptedAnswer": {"@type": "Answer", "text": "Not usually. OpenVector groups pixels into a small palette, so the faint off-color pixels that compression leaves around edges join the nearest main color. A very blurry or heavily compressed JPG still gives rougher edges than a clean original."}},
+        {"@type": "Question", "name": "Can I convert a JPG photo to a vector?", "acceptedAnswer": {"@type": "Answer", "text": "You can, but photographs trace into thousands of small shapes and rarely make a useful vector. Logos, icons, flat illustrations and line art give the best results."}}
+      ]
+    }
+  ]
+}
+</script>
+<style>body{margin:0;background:#17181b;color:#e4e5e7;font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}main{max-width:46rem;margin:0 auto;padding:64px 16px}h2{font-size:1.15rem;margin-top:2em}h3{font-size:1rem;margin:1.5em 0 .25em}p,li{color:#a9abb0}a{color:#e4e5e7}pre{background:#0f1012;border:1px solid #2a2c31;border-radius:6px;padding:12px 14px;overflow-x:auto;font-size:14px}code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;color:#e4e5e7}.cta{display:inline-block;margin:8px 0;padding:10px 16px;border-radius:6px;background:#e4e5e7;color:#17181b;font-weight:600;text-decoration:none}</style>
+<main>
+<p><a href="/">OpenVector</a></p>
+<h1>Convert JPG to SVG</h1>
+<p>OpenVector traces a JPG or JPEG image into an SVG made of real vector paths, so a logo or drawing you only have as a JPG becomes sharp at any size and editable in Figma, Illustrator or Inkscape. It is free and open source, and it runs in your browser, so the image is never uploaded.</p>
+<p><a class="cta" href="/editor/">Open the editor</a></p>
+
+<h2>How to convert a JPG to SVG</h2>
+<ol>
+<li>Open the <a href="/editor/">OpenVector editor</a> and drop your JPG onto it, or use Open.</li>
+<li>Follow the basic wizard. OpenVector looks at the image, finds its main colors and suggests a palette.</li>
+<li>Review the colors. Each color becomes one SVG shape, so keep only the colors the artwork really uses.</li>
+<li>If the logo sits on a white or colored background, remove that background color so the SVG has nothing behind the artwork.</li>
+<li>Export as SVG. The same trace can also be saved as PDF, EPS, AI, DXF or EMF.</li>
+</ol>
+
+<h2>JPEG compression and clean edges</h2>
+<p>JPEG compression leaves faint blocks and off-color pixels around edges, which is why a traced JPG can look rough in tools that follow every pixel. OpenVector first groups the pixels into a small palette, so most of that noise joins the nearest main color and the edges trace as smooth curves. A very blurry or heavily compressed JPG still gives rougher edges than a clean original, so use the largest, least compressed copy you have.</p>
+
+<h2>Which JPG files trace well</h2>
+<p>Tracing works best on logos, icons, badges, flat illustrations, and scanned sketches or line art. Photographs are a poor fit: they trace into thousands of small shapes, and the SVG ends up larger and harder to edit than the JPG.</p>
+
+<h2>Converting many JPGs at once</h2>
+<p>The <a href="https://github.com/Microck/openvector/releases/latest">desktop app</a> for Windows, macOS and Linux converts a whole batch with the same settings. The same engine is on npm, so you can convert from a terminal or a build step with Node.js 22.19 or later:</p>
+<pre><code>npx openvector vectorize badge.jpg --output badge.svg
+npx openvector batch scan-1.jpg scan-2.jpg --format svg --output-dir vectors</code></pre>
+
+<h2>Questions</h2>
+<h3>Is converting JPG to SVG with OpenVector free?</h3>
+<p>Yes. OpenVector is free and open source under AGPLv3, with no account, watermark or export limit.</p>
+<h3>Is my JPG uploaded to a server?</h3>
+<p>No. The tracing engine runs in your browser as WebAssembly, so the JPG and the SVG stay on your device.</p>
+<h3>Does JPEG compression ruin the trace?</h3>
+<p>Not usually. OpenVector groups pixels into a small palette, so the faint off-color pixels that compression leaves around edges join the nearest main color. A very blurry or heavily compressed JPG still gives rougher edges than a clean original.</p>
+<h3>Can I convert a JPG photo to a vector?</h3>
+<p>You can, but photographs trace into thousands of small shapes and rarely make a useful vector. Logos, icons, flat illustrations and line art give the best results.</p>
+
+<h2>Related</h2>
+<ul>
+<li><a href="/png-to-svg/">Convert PNG to SVG</a></li>
+<li><a href="/#features">All OpenVector features</a></li>
+<li><a href="https://github.com/Microck/openvector">Source code on GitHub</a></li>
+</ul>
+<p><a class="cta" href="/editor/">Convert a JPG now</a></p>
+</main>
+<script defer src="https://static.cloudflareinsights.com/beacon.min.js" data-cf-beacon='{"token": "2f1d95923c2648a2b980dc6d376db19f"}'></script>
+</html>

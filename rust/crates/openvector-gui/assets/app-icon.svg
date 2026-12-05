@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1E2B4D"/>
+      <stop offset="55%" stop-color="#2B5CE0"/>
+      <stop offset="100%" stop-color="#163585"/>
+    </linearGradient>
+  </defs>
+  <rect x="48" y="48" width="928" height="928" rx="210" fill="url(#bg)"/>
+  <g fill="#FFFFFF" fill-rule="evenodd">
+    <!-- Outer seal ring -->
+    <path d="M512 152c198.822 0 360 161.178 360 360S710.822 872 512 872 152 710.822 152 512s161.178-360 360-360zm0 62c-164.581 0-298 133.419-298 298s133.419 298 298 298 298-133.419 298-298-133.419-298-298-298z"/>
+    <!-- Inner ring -->
+    <path d="M512 254c142.49 0 258 115.51 258 258S654.49 770 512 770 254 654.49 254 512s115.51-258 258-258zm0 36c-122.607 0-222 99.393-222 222s99.393 222 222 222 222-99.393 222-222-99.393-222-222-222z"/>
+    <!-- Vector pen nib -->
+    <path d="M512 326l120 220-46 104H438l-46-104L512 326zm0 92l-24 114h48l-24-114z"/>
+    <rect x="424" y="668" width="176" height="36" rx="12"/>
+  </g>
+</svg>

@@ -1,0 +1,18 @@
+/*
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Strict-Transport-Security: max-age=31536000
+
+# Only the editor needs cross-origin isolation, for shared Wasm memory. The landing page stays unisolated so it
+# can embed third-party ads.
+/editor/*
+  Cross-Origin-Opener-Policy: same-origin
+  Cross-Origin-Embedder-Policy: require-corp
+
+/editor/engine/*
+  Cache-Control: public, max-age=31536000, immutable
+
+# License texts are notices, not content. Keep them out of search results so they
+# stop showing up as duplicate pages in Search Console.
+/licenses/*
+  X-Robots-Tag: noindex

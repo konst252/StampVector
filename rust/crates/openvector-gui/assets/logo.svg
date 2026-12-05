@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <g fill="#000000" fill-rule="evenodd">
+    <!-- Outer double circular stamp seal ring with cardinal registration notches -->
+    <path d="M512 80c238.587 0 432 193.413 432 432S750.587 944 512 944 80 750.587 80 512 273.413 80 512 80zm0 72c-198.822 0-360 161.178-360 360s161.178 360 360 360 360-161.178 360-360-161.178-360-360-360z"/>
+    <path d="M512 204c170.104 0 308 137.896 308 308S682.104 820 512 820 204 682.104 204 512s137.896-308 308-308zm0 44c-145.803 0-264 118.197-264 264s118.197 264 264 264 264-118.197 264-264-118.197-264-264-264z"/>
+    <!-- Inner vector pen nib (engraving/tracing mark) -->
+    <path d="M512 288L658 558l-56 126H422l-56-126L512 288zm0 112l-30 144h60l-30-144z"/>
+    <!-- Base bar & anchor handle -->
+    <rect x="404" y="706" width="216" height="44" rx="14"/>
+  </g>
+</svg>
