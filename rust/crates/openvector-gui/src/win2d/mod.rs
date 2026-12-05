@@ -532,9 +532,11 @@ impl AppState {
             return;
         };
         let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
-        match export_stamp_svg(&input).and_then(|svg| {
-            std::fs::write(&out_path, svg).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
-        }) {
+        match export_stamp_svg(&input)
+            .map_err(|e| e.to_string())
+            .and_then(|svg| {
+                std::fs::write(&out_path, svg).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
+            }) {
             Ok(()) => {
                 self.status_error = false;
                 self.status = format!("SVG сохранён: {}", out_path.file_name().unwrap_or_default().to_string_lossy());

@@ -11,7 +11,7 @@ use std::{
 use openvector::{
     contour_fitting::FittedGeometry,
     image_input::decode_image,
-    pdf_input::{inspect_pdf_bytes, is_pdf_bytes, rasterize_pdf_page_png, PdfInfo},
+    pdf_input::{inspect_pdf, is_pdf, rasterize_pdf_page, PdfInfo},
     stamp_trace::{
         prepare_stamp_with_regions, render_stamp_vector_bgra, trace_stamp_with_regions,
         StampRegion, StampTraceOptions, StampVectorOptions,
@@ -309,8 +309,8 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
             WorkerCommand::LoadFile { path, options, vector_options } => {
                 match std::fs::read(&path) {
                     Ok(bytes) => {
-                        if is_pdf_bytes(&bytes) {
-                            match inspect_pdf_bytes(&bytes) {
+                        if is_pdf(&bytes) {
+                            match inspect_pdf(&bytes) {
                                 Ok(info) => push_event(
                                     hwnd,
                                     &shared,
@@ -350,21 +350,28 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                 dpi,
                 options,
                 vector_options,
-            } => match rasterize_pdf_page_png(&bytes, page_1based, dpi) {
-                Ok(png_bytes) => {
+            } => match rasterize_pdf_page(&bytes, page_1based.saturating_sub(1), dpi) {
+                Ok(decoded) => {
                     let base = path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "document.pdf".into());
                     let title = format!("{base} (стр. {page_1based})");
-                    handle_decoded_bytes(
+                    let display_bgra = Arc::new(flatten_on_white(&decoded.bgra));
+                    let loaded = LoadedImage {
+                        path,
+                        display_name: title,
+                        width: decoded.width,
+                        height: decoded.height,
+                        original_bgra: Arc::new(decoded.bgra),
+                        display_bgra,
+                    };
+                    emit_loaded_and_trace(
                         hwnd,
                         &shared,
                         &latest_gen,
                         &mut source,
-                        path,
-                        title,
-                        &png_bytes,
+                        loaded,
                         options,
                         vector_options,
                     );
