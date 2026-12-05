@@ -1394,8 +1394,8 @@ impl AppState {
         let bh = self.backbuffer.height;
         let mem_dc = self.backbuffer.mem_dc;
 
-        let card_w = 380;
-        let card_h = 220;
+        let card_w = 436;
+        let card_h = 266;
         let cx = (bw - card_w) / 2;
         let cy = (bh - card_h) / 2;
         let card = Rect::new(cx, cy, card_w, card_h);
@@ -1409,17 +1409,30 @@ impl AppState {
         draw_text(mem_dc, self.fonts.bold, Rect::new(cx + 16, cy + 14, card_w - 32, 22), &format!("Импорт PDF · {name}"), TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         let page_str = format!("Страница {} из {}", pdf.page_1based, pdf.info.page_count);
-        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 52, 160, 26), &page_str, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 50, 180, 26), &page_str, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         let page = pdf.page_1based;
         let total = pdf.info.page_count;
         let dpi = pdf.dpi;
-        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 86, cy + 52, 32, 26), "-", page > 1, false, false, HitAction::PdfPageDelta(-1));
-        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 48, cy + 52, 32, 26), "+", page < total, false, false, HitAction::PdfPageDelta(1));
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 86, cy + 50, 32, 26), "-", page > 1, false, false, HitAction::PdfPageDelta(-1));
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 48, cy + 50, 32, 26), "+", page < total, false, false, HitAction::PdfPageDelta(1));
 
-        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 96, 120, 26), "Качество DPI:", MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        self.draw_btn(next_id, hover, Rect::new(cx + 146, cy + 96, 66, 26), "150", true, dpi == 150, false, HitAction::PdfDpi(150));
-        self.draw_btn(next_id, hover, Rect::new(cx + 220, cy + 96, 66, 26), "300", true, dpi == 300, false, HitAction::PdfDpi(300));
-        self.draw_btn(next_id, hover, Rect::new(cx + 294, cy + 96, 70, 26), "600", true, dpi == 600, false, HitAction::PdfDpi(600));
+        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 90, 110, 26), "Качество DPI:", MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(cx + 132, cy + 90, 64, 26), "150", true, dpi == 150, false, HitAction::PdfDpi(150));
+        self.draw_btn(next_id, hover, Rect::new(cx + 202, cy + 90, 64, 26), "300", true, dpi == 300, false, HitAction::PdfDpi(300));
+        self.draw_btn(next_id, hover, Rect::new(cx + 272, cy + 90, 64, 26), "600", true, dpi == 600, false, HitAction::PdfDpi(600));
+        self.draw_btn(next_id, hover, Rect::new(cx + 342, cy + 90, 78, 26), "1200", true, dpi == 1200, false, HitAction::PdfDpi(1200));
+
+        let (w_pt, h_pt) = pdf.info.page_sizes_pt.get(page.saturating_sub(1)).copied().unwrap_or((595.0, 842.0));
+        let (px_w, px_h) = openvector::pdf_input::pdf_render_dimensions(w_pt, h_pt, dpi);
+        draw_text(mem_dc, self.fonts.small, Rect::new(cx + 16, cy + 126, card_w - 32, 18), &format!("Итоговый растр: {px_w} × {px_h} пикс."), MUTED, DT_LEFT | DT_SINGLELINE);
+        draw_text(
+            mem_dc,
+            self.fonts.small,
+            Rect::new(cx + 16, cy + 150, card_w - 32, 54),
+            "Любой PDF (пиксельный или векторный с незамкнутыми кривыми и разрозненными элементами) объединяется в единый замкнутый контур SVG. Для тонкого вектора выберите 600–1200 DPI.",
+            MUTED,
+            DT_LEFT | DT_WORDBREAK,
+        );
 
         self.draw_btn(next_id, hover, Rect::new(cx + card_w - 220, cy + card_h - 46, 94, 30), "Отмена", true, false, false, HitAction::PdfCancel);
         self.draw_btn(next_id, hover, Rect::new(cx + card_w - 118, cy + card_h - 46, 102, 30), "Импорт", true, false, true, HitAction::PdfConfirm);

@@ -1763,8 +1763,7 @@ impl OpenVectorApp {
             .get(pdf.page_1based.saturating_sub(1))
             .copied()
             .unwrap_or((595.0, 842.0));
-        let px_w = (page_size.0 / 72.0 * pdf.dpi as f64).round() as usize;
-        let px_h = (page_size.1 / 72.0 * pdf.dpi as f64).round() as usize;
+        let (px_w, px_h) = openvector::pdf_input::pdf_render_dimensions(page_size.0, page_size.1, pdf.dpi);
 
         div()
             .absolute()
@@ -1832,13 +1831,16 @@ impl OpenVectorApp {
                             self.stamp_btn("pdf-150", "150 DPI", true, pdf.dpi == 150, StampAction::PdfDpi(150), cx),
                             self.stamp_btn("pdf-300", "300 DPI", true, pdf.dpi == 300, StampAction::PdfDpi(300), cx),
                             self.stamp_btn("pdf-600", "600 DPI", true, pdf.dpi == 600, StampAction::PdfDpi(600), cx),
+                            self.stamp_btn("pdf-1200", "1200 DPI", true, pdf.dpi == 1200, StampAction::PdfDpi(1200), cx),
                         ]),
                     ))
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(rgb(theme::MUTED))
-                            .child(format!("Итоговый растр: {px_w} × {px_h} пикс.")),
+                            .child(format!(
+                                "Итоговый растр: {px_w} × {px_h} пикс. Любой PDF (пиксельный или векторный с незамкнутыми кривыми) объединяется в единый замкнутый контур SVG; для тонкого вектора выберите 600–1200 DPI."
+                            )),
                     )
                     .child(
                         div()
