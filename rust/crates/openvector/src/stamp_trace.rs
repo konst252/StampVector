@@ -12,7 +12,7 @@ use crate::contour_fitting::{Cubic, FitRegion, FittedGeometry};
 use crate::export_options::Layout;
 use crate::fitting::FitNode;
 use crate::image_document::DocumentObserver;
-use crate::potrace::{trace_binary_potrace, PotraceConfig};
+use crate::potrace::{trace_binary_potrace, trace_binary_potrace_guided, LumaEdgeGuide, PotraceConfig};
 use crate::vector_output::{
     read_vector_output, walk_vector_output, VectorOutputError, VectorOutputInput, VectorWriter,
 };
@@ -52,6 +52,8 @@ pub struct StampTraceOptions {
     pub invert: bool,
     /// Positive values thicken, negative values thin, zero preserves width.
     pub thickness_pixels: i32,
+    /// Normalize stroke thickness across lettering (`0` = off, `-1` = auto median, `2..=32` = target px).
+    pub uniform_stroke_width: i32,
     /// Protect small punctuation/serif components near larger foreground strokes.
     pub preserve_small_details: bool,
     /// Local mean adaptive thresholding for uneven background illumination.
@@ -79,6 +81,7 @@ impl Default for StampTraceOptions {
             minimum_component_pixels: 0,
             invert: false,
             thickness_pixels: 0,
+            uniform_stroke_width: 0,
             preserve_small_details: false,
             adaptive_threshold: false,
             adaptive_block_size: 31,
@@ -107,6 +110,7 @@ impl StampTraceOptions {
                 .min(1_000_000) as usize,
             invert: settings["stampInvert"].as_bool().unwrap_or(def.invert),
             thickness_pixels: settings["stampThicknessPixels"].as_i64().unwrap_or(def.thickness_pixels as i64).clamp(-32, 32) as i32,
+            uniform_stroke_width: settings["stampUniformStrokeWidth"].as_i64().unwrap_or(def.uniform_stroke_width as i64).clamp(-1, 32) as i32,
             preserve_small_details: settings["stampPreserveDetails"].as_bool().unwrap_or(def.preserve_small_details),
             adaptive_threshold: settings["stampAdaptive"].as_bool().unwrap_or(def.adaptive_threshold),
             adaptive_block_size: if block % 2 == 0 { block + 1 } else { block },
@@ -135,6 +139,10 @@ pub struct StampRegion {
     pub alphamax: Option<f64>,
     #[serde(default)]
     pub opttolerance: Option<f64>,
+    #[serde(default)]
+    pub smooth_max_step: Option<f64>,
+    #[serde(default)]
+    pub subpixel_snap: Option<bool>,
     pub smoothness: Option<i32>,
     pub curve_complexity: Option<i32>,
     pub detect_corners: Option<bool>,
@@ -146,6 +154,10 @@ pub struct StampRegion {
 pub struct StampVectorOptions {
     /// Potrace corner smoothing threshold in [0.0, 1.334] (Inkscape default 1.00).
     pub alphamax: f64,
+    /// Only apply full `alphamax` to corners whose shorter leg <= `smooth_max_step` px (0 = all).
+    pub smooth_max_step: f64,
+    /// Snap Potrace polygon vertices to continuous grayscale edge (`L == threshold`).
+    pub subpixel_snap: bool,
     /// Potrace curve optimization tolerance in [0.0, 1.0] (Inkscape default 0.20).
     pub opttolerance: f64,
     pub smoothness: i32,
@@ -158,6 +170,8 @@ impl Default for StampVectorOptions {
     fn default() -> Self {
         Self {
             alphamax: 1.0,
+            smooth_max_step: 4.0,
+            subpixel_snap: true,
             opttolerance: 0.2,
             smoothness: 4,
             curve_complexity: 8,
@@ -225,6 +239,10 @@ pub fn prepare_mask_from_luma(
             options.minimum_component_pixels,
             options.preserve_small_details,
         );
+    }
+
+    if options.uniform_stroke_width != 0 {
+        equalize_stroke_width(&mut black, width, height, options.uniform_stroke_width);
     }
 
     if options.thickness_pixels > 0 {
@@ -372,6 +390,7 @@ fn potrace_config_for(vector_options: StampVectorOptions) -> PotraceConfig {
     PotraceConfig {
         turdsize: 0,
         alphamax,
+        smooth_max_step: vector_options.smooth_max_step.clamp(0.0, 64.0),
         opticurve: opttolerance > 0.0,
         opttolerance,
     }
@@ -403,17 +422,42 @@ pub fn trace_luma_with_regions(
     regions: &[StampRegion],
 ) -> Result<(Vec<bool>, FittedGeometry), String> {
     let composite_mask = prepare_mask_from_luma_with_regions(width, height, source_lum, base, regions)?;
-    let geometry = trace_mask_with_regions(width, height, &composite_mask, base_vector, regions)?;
+    let geometry = trace_mask_with_regions(
+        width,
+        height,
+        source_lum,
+        base,
+        &composite_mask,
+        base_vector,
+        regions,
+    )?;
     Ok((composite_mask, geometry))
+}
+
+fn can_subpixel_snap(trace_opts: StampTraceOptions, vec_opts: StampVectorOptions) -> bool {
+    vec_opts.subpixel_snap
+        && trace_opts.thickness_pixels == 0
+        && trace_opts.uniform_stroke_width == 0
+        && !trace_opts.adaptive_threshold
+        && trace_opts.repair_lines == 0
 }
 
 fn trace_mask_with_regions(
     width: usize,
     height: usize,
+    source_lum: &[u8],
+    base: StampTraceOptions,
     composite_mask: &[bool],
     base_vector: StampVectorOptions,
     regions: &[StampRegion],
 ) -> Result<FittedGeometry, String> {
+    let base_guide = can_subpixel_snap(base, base_vector).then_some(LumaEdgeGuide {
+        width,
+        height,
+        lum: source_lum,
+        threshold: base.threshold,
+    });
+
     let custom_regions: Vec<&StampRegion> = regions
         .iter()
         .filter(|r| {
@@ -423,14 +467,24 @@ fn trace_mask_with_regions(
                 && ry1 > r.y.min(height)
                 && (r.alphamax.is_some()
                     || r.opttolerance.is_some()
+                    || r.smooth_max_step.is_some()
+                    || r.subpixel_snap.is_some()
                     || r.smoothness.is_some()
                     || r.curve_complexity.is_some()
-                    || r.detect_corners.is_some())
+                    || r.detect_corners.is_some()
+                    || r.options.threshold != base.threshold
+                    || r.options.uniform_stroke_width != 0)
         })
         .collect();
 
     if custom_regions.is_empty() {
-        return trace_binary_potrace(width, height, composite_mask, potrace_config_for(base_vector));
+        return trace_binary_potrace_guided(
+            width,
+            height,
+            composite_mask,
+            potrace_config_for(base_vector),
+            base_guide,
+        );
     }
 
     let mut base_mask = composite_mask.to_vec();
@@ -446,7 +500,13 @@ fn trace_mask_with_regions(
 
     let mut parts: Vec<(FittedGeometry, f64, f64)> = Vec::new();
     if base_mask.iter().any(|&v| v) {
-        let base_geo = trace_binary_potrace(width, height, &base_mask, potrace_config_for(base_vector))?;
+        let base_geo = trace_binary_potrace_guided(
+            width,
+            height,
+            &base_mask,
+            potrace_config_for(base_vector),
+            base_guide,
+        )?;
         parts.push((base_geo, 0.0, 0.0));
     }
 
@@ -461,12 +521,16 @@ fn trace_mask_with_regions(
         let cw = rw + PAD * 2;
         let ch = rh + PAD * 2;
         let mut canvas = vec![false; cw * ch];
+        let mut crop_lum = vec![255u8; cw * ch];
         let mut has_ink = false;
         for row in 0..rh {
             for col in 0..rw {
-                if composite_mask[(ry0 + row) * width + (rx0 + col)] {
+                let src_idx = (ry0 + row) * width + (rx0 + col);
+                let dst_idx = (row + PAD) * cw + (col + PAD);
+                crop_lum[dst_idx] = source_lum[src_idx];
+                if composite_mask[src_idx] {
                     has_ink = true;
-                    canvas[(row + PAD) * cw + (col + PAD)] = true;
+                    canvas[dst_idx] = true;
                 }
             }
         }
@@ -475,18 +539,38 @@ fn trace_mask_with_regions(
         }
         let region_vec = StampVectorOptions {
             alphamax: r.alphamax.unwrap_or(base_vector.alphamax),
+            smooth_max_step: r.smooth_max_step.unwrap_or(base_vector.smooth_max_step),
+            subpixel_snap: r.subpixel_snap.unwrap_or(base_vector.subpixel_snap),
             opttolerance: r.opttolerance.unwrap_or(base_vector.opttolerance),
             smoothness: r.smoothness.unwrap_or(base_vector.smoothness),
             curve_complexity: r.curve_complexity.unwrap_or(base_vector.curve_complexity),
             detect_corners: r.detect_corners.unwrap_or(base_vector.detect_corners),
             smoothing_anti_alias: base_vector.smoothing_anti_alias,
         };
-        let geo = trace_binary_potrace(cw, ch, &canvas, potrace_config_for(region_vec))?;
+        let region_guide = can_subpixel_snap(r.options, region_vec).then_some(LumaEdgeGuide {
+            width: cw,
+            height: ch,
+            lum: &crop_lum,
+            threshold: r.options.threshold,
+        });
+        let geo = trace_binary_potrace_guided(
+            cw,
+            ch,
+            &canvas,
+            potrace_config_for(region_vec),
+            region_guide,
+        )?;
         parts.push((geo, rx0 as f64 - PAD as f64, ry0 as f64 - PAD as f64));
     }
 
     if parts.is_empty() {
-        return trace_binary_potrace(width, height, composite_mask, potrace_config_for(base_vector));
+        return trace_binary_potrace_guided(
+            width,
+            height,
+            composite_mask,
+            potrace_config_for(base_vector),
+            base_guide,
+        );
     }
     merge_fitted_geometries(&parts)
 }
@@ -907,6 +991,144 @@ fn morph_erode_in_place(mask: &mut [bool], width: usize, height: usize, radius: 
     }
 }
 
+/// Equalize foreground stroke widths to a uniform thickness (`target_width`: `-1` = auto median,
+/// `1..=32` = exact pixel thickness) using fast Zhang-Suen medial-axis thinning on the tight
+/// foreground bounding box followed by O(W*H) Euclidean distance reconstruction.
+fn equalize_stroke_width(mask: &mut [bool], width: usize, height: usize, target_width: i32) {
+    if target_width == 0 || width < 3 || height < 3 {
+        return;
+    }
+    let mut min_x = width;
+    let mut min_y = height;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..height {
+        let row = y * width;
+        for x in 0..width {
+            if mask[row + x] {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+
+    // Pad bounding box so Zhang-Suen and dilated reconstruction never clip on borders.
+    let pad = if target_width > 0 { ((target_width + 1) / 2).max(2) as usize } else { 8usize };
+    let bx0 = min_x.saturating_sub(pad);
+    let by0 = min_y.saturating_sub(pad);
+    let bx1 = (max_x + 1 + pad).min(width);
+    let by1 = (max_y + 1 + pad).min(height);
+    let bw = bx1 - bx0 + 2;
+    let bh = by1 - by0 + 2;
+    let mut skel = vec![false; bw * bh];
+    for y in by0..by1 {
+        let src_row = y * width;
+        let dst_row = (y - by0 + 1) * bw;
+        for x in bx0..bx1 {
+            skel[dst_row + (x - bx0 + 1)] = mask[src_row + x];
+        }
+    }
+
+    let bg_dist_sq = if target_width < 0 {
+        Some(squared_distance_to_features(&skel, bw, bh, false))
+    } else {
+        None
+    };
+
+    // Zhang-Suen 2-subiteration topological thinning (stops as soon as 1-px medial axis stabilizes).
+    let mut to_clear = Vec::with_capacity(256);
+    for _iter in 0..48 {
+        let mut changed = false;
+        for step in 0..2 {
+            to_clear.clear();
+            for y in 1..bh - 1 {
+                let r_up = (y - 1) * bw;
+                let r_cur = y * bw;
+                let r_dn = (y + 1) * bw;
+                for x in 1..bw - 1 {
+                    if !skel[r_cur + x] {
+                        continue;
+                    }
+                    let p2 = skel[r_up + x] as u8;
+                    let p3 = skel[r_up + x + 1] as u8;
+                    let p4 = skel[r_cur + x + 1] as u8;
+                    let p5 = skel[r_dn + x + 1] as u8;
+                    let p6 = skel[r_dn + x] as u8;
+                    let p7 = skel[r_dn + x - 1] as u8;
+                    let p8 = skel[r_cur + x - 1] as u8;
+                    let p9 = skel[r_up + x - 1] as u8;
+
+                    let b = p2 + p3 + p4 + p5 + p6 + p7 + p8 + p9;
+                    if !(2..=6).contains(&b) {
+                        continue;
+                    }
+                    let a = (p2 == 0 && p3 == 1) as u8
+                        + (p3 == 0 && p4 == 1) as u8
+                        + (p4 == 0 && p5 == 1) as u8
+                        + (p5 == 0 && p6 == 1) as u8
+                        + (p6 == 0 && p7 == 1) as u8
+                        + (p7 == 0 && p8 == 1) as u8
+                        + (p8 == 0 && p9 == 1) as u8
+                        + (p9 == 0 && p2 == 1) as u8;
+                    if a != 1 {
+                        continue;
+                    }
+                    let cond = if step == 0 {
+                        (p2 & p4 & p6) == 0 && (p4 & p6 & p8) == 0
+                    } else {
+                        (p2 & p4 & p8) == 0 && (p2 & p6 & p8) == 0
+                    };
+                    if cond {
+                        to_clear.push(r_cur + x);
+                    }
+                }
+            }
+            if !to_clear.is_empty() {
+                changed = true;
+                for &idx in &to_clear {
+                    skel[idx] = false;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let radius = if target_width > 0 {
+        ((target_width.clamp(1, 32) as f64) - 1.0) * 0.5
+    } else if let Some(ref d2) = bg_dist_sq {
+        let mut radii: Vec<f64> = skel
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| s.then(|| (d2[i].sqrt() - 1.0).max(0.0)))
+            .collect();
+        if radii.is_empty() {
+            return;
+        }
+        radii.sort_unstable_by(|a, b| a.total_cmp(b));
+        radii[radii.len() / 2]
+    } else {
+        return;
+    };
+
+    let rad_sq = radius * radius + 0.18;
+    let skel_dist = squared_distance_to_features(&skel, bw, bh, true);
+
+    for y in by0..by1 {
+        let dst_row = y * width;
+        let src_row = (y - by0 + 1) * bw;
+        for x in bx0..bx1 {
+            mask[dst_row + x] = skel_dist[src_row + (x - bx0 + 1)] <= rad_sq;
+        }
+    }
+}
+
 fn smooth_binary_mask(mask: &mut Vec<bool>, width: usize, height: usize, passes: u8) {
     if width < 3 || height < 3 {
         return;
@@ -1256,6 +1478,8 @@ mod tests {
             options: StampTraceOptions { threshold: 200, ..StampTraceOptions::default() },
             alphamax: Some(0.5),
             opttolerance: Some(0.1),
+            smooth_max_step: None,
+            subpixel_snap: None,
             smoothness: Some(2),
             curve_complexity: Some(10),
             detect_corners: Some(true),
@@ -1295,5 +1519,35 @@ mod tests {
     #[test]
     fn rejects_invalid_dimensions() {
         assert!(threshold_bgra(2, 2, &[0; 4], ThresholdOptions::default()).is_err());
+    }
+
+    #[test]
+    fn uniform_stroke_width_equalizes_thin_and_thick_bars() {
+        let w = 48usize;
+        let h = 24usize;
+        let mut raw = vec![255u8; w * h];
+        // Thin 2px vertical bar on left (x=8..10) and thick 7px vertical bar on right (x=28..35).
+        for y in 4..20 {
+            for x in 8..10 {
+                raw[y * w + x] = 0;
+            }
+            for x in 28..35 {
+                raw[y * w + x] = 0;
+            }
+        }
+        let res = prepare_stamp_bgra(
+            w,
+            h,
+            &pixels(&raw),
+            StampTraceOptions {
+                uniform_stroke_width: 4,
+                ..StampTraceOptions::default()
+            },
+        )
+        .unwrap();
+        let left_width: usize = (0..24).filter(|&x| res.bgra[(12 * w + x) * 4] == 0).count();
+        let right_width: usize = (24..w).filter(|&x| res.bgra[(12 * w + x) * 4] == 0).count();
+        assert!((3..=5).contains(&left_width), "expected left bar ~4px, got {left_width}");
+        assert!((3..=5).contains(&right_width), "expected right bar ~4px, got {right_width}");
     }
 }

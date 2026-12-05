@@ -246,6 +246,20 @@ impl StampWorkspaceState {
             .and_then(|r| r.opttolerance)
             .unwrap_or(self.vector_options.opttolerance)
     }
+
+    pub fn active_smooth_max_step(&self) -> f64 {
+        self.selected_region
+            .and_then(|id| self.regions.iter().find(|r| r.id == id))
+            .and_then(|r| r.smooth_max_step)
+            .unwrap_or(self.vector_options.smooth_max_step)
+    }
+
+    pub fn active_subpixel_snap(&self) -> bool {
+        self.selected_region
+            .and_then(|id| self.regions.iter().find(|r| r.id == id))
+            .and_then(|r| r.subpixel_snap)
+            .unwrap_or(self.vector_options.subpixel_snap)
+    }
 }
 
 const OVERLAY_COLORS: [(u32, &str); 5] = [
@@ -416,9 +430,20 @@ impl OpenVectorApp {
                 }
             }
             StampAction::ToggleOption(key) => {
-                let opts = self.stamp.active_options_mut();
-                if key == "invert" {
-                    opts.invert = !opts.invert;
+                if key == "subpixel_snap" {
+                    let cur = self.stamp.active_subpixel_snap();
+                    if let Some(id) = self.stamp.selected_region {
+                        if let Some(r) = self.stamp.regions.iter_mut().find(|r| r.id == id) {
+                            r.subpixel_snap = Some(!cur);
+                        }
+                    } else {
+                        self.stamp.vector_options.subpixel_snap = !cur;
+                    }
+                } else {
+                    let opts = self.stamp.active_options_mut();
+                    if key == "invert" {
+                        opts.invert = !opts.invert;
+                    }
                 }
                 self.stamp.push_history();
                 self.sync_stamp_scalars_from_state();
@@ -518,7 +543,13 @@ impl OpenVectorApp {
             "min_pixels" => opts.minimum_component_pixels as i32,
             "thickness" => opts.thickness_pixels,
             "alphamax" => (self.stamp.active_alphamax() * 100.0).round() as i32,
+            "smooth_max_step" => self.stamp.active_smooth_max_step().round() as i32,
             "opttolerance" => (self.stamp.active_opttolerance() * 100.0).round() as i32,
+            "uniform_stroke" => match opts.uniform_stroke_width {
+                ..=-1 => 1,
+                0 => 0,
+                n => n.clamp(2, 24),
+            },
             "overlay_opacity" => (self.stamp.overlay_opacity * 100.0).round() as i32,
             _ => 0,
         }
@@ -541,6 +572,17 @@ impl OpenVectorApp {
                 self.stamp.vector_options.alphamax = v;
                 return;
             }
+            "smooth_max_step" => {
+                let v = value.clamp(0, 16) as f64;
+                if let Some(id) = self.stamp.selected_region {
+                    if let Some(r) = self.stamp.regions.iter_mut().find(|r| r.id == id) {
+                        r.smooth_max_step = Some(v);
+                        return;
+                    }
+                }
+                self.stamp.vector_options.smooth_max_step = v;
+                return;
+            }
             "opttolerance" => {
                 let v = (value.clamp(0, 100) as f64) / 100.0;
                 if let Some(id) = self.stamp.selected_region {
@@ -559,6 +601,11 @@ impl OpenVectorApp {
             "threshold" => opts.threshold = value.clamp(0, 255) as u8,
             "min_pixels" => opts.minimum_component_pixels = value.clamp(0, 500) as usize,
             "thickness" => opts.thickness_pixels = value.clamp(-16, 16),
+            "uniform_stroke" => opts.uniform_stroke_width = match value.clamp(0, 24) {
+                0 => 0,
+                1 => -1,
+                n => n,
+            },
             _ => {}
         }
     }
@@ -659,7 +706,7 @@ impl OpenVectorApp {
             self.sync_stamp_scalars_from_state();
             if drag.key != "overlay_opacity" {
                 // While dragging, update lightweight binary preview only (~5-15ms) so old PCs never stutter.
-                let is_raster_param = matches!(drag.key, "threshold" | "min_pixels" | "thickness");
+                let is_raster_param = matches!(drag.key, "threshold" | "min_pixels" | "thickness" | "uniform_stroke");
                 self.schedule_stamp_recompute(!is_raster_param, cx);
             }
             cx.notify();
@@ -670,7 +717,13 @@ impl OpenVectorApp {
         match key {
             "threshold" => format!("{:.3}", value as f64 / 255.0).replace('.', ","),
             "alphamax" => format!("{:.2}", value as f64 / 100.0).replace('.', ","),
+            "smooth_max_step" => if value <= 0 { "Все".into() } else { format!("≤{value} пикс") },
             "opttolerance" => format!("{:.3}", value as f64 / 100.0).replace('.', ","),
+            "uniform_stroke" => match value {
+                0 => "Выкл".into(),
+                1 => "Авто".into(),
+                n => format!("{n} пикс"),
+            },
             "overlay_opacity" => format!("{value}%"),
             _ => value.to_string(),
         }
@@ -1183,10 +1236,19 @@ impl OpenVectorApp {
                             StampAction::ToggleOption("invert"),
                             cx,
                         ))
+                        .child(self.stamp_check(
+                            "stamp-subpixel",
+                            "Точная граница (субпикс.)",
+                            self.stamp.active_subpixel_snap(),
+                            StampAction::ToggleOption("subpixel_snap"),
+                            cx,
+                        ))
                         .child(self.stamp_slider("min_pixels", "Пятна (мин. пикс.)", 0, 100, 1, cx))
                         .child(self.stamp_slider("alphamax", "Сглаживание углов", 0, 134, 5, cx))
+                        .child(self.stamp_slider("smooth_max_step", "Шаг сглаживания (зубцы)", 0, 16, 1, cx))
                         .child(self.stamp_slider("opttolerance", "Оптимизация", 0, 100, 5, cx))
-                        .child(self.stamp_slider("thickness", "Толщина линий (пикс.)", -16, 16, 1, cx)),
+                        .child(self.stamp_slider("thickness", "Толщина линий (пикс.)", -16, 16, 1, cx))
+                        .child(self.stamp_slider("uniform_stroke", "Единая толщина штриха", 0, 24, 1, cx)),
                 ))
                 .child(group(
                     "Правки",
@@ -1666,6 +1728,8 @@ impl OpenVectorApp {
                         options: self.stamp.options,
                         alphamax: None,
                         opttolerance: None,
+                        smooth_max_step: None,
+                        subpixel_snap: None,
                         smoothness: None,
                         curve_complexity: None,
                         detect_corners: None,

@@ -28,6 +28,7 @@ Automatically convert a PNG, BMP, JPEG, GIF or TIFF image to vector paths.
       --stamp-preserve-details     Keep small details near larger strokes.
       --stamp-invert               Invert black and white polarity.
       --stamp-thickness <-32..32>  Thicken (+) or thin (-) strokes in pixels.
+      --stamp-uniform-stroke <-1..32> Equalize strokes (0=off, -1=auto median, 2..32=px).
       --stamp-adaptive             Use local adaptive thresholding.
       --stamp-adaptive-block <n>   Odd window size for adaptive threshold (5..151).
       --stamp-adaptive-bias <n>    Bias subtracted from local mean (-60..60).
@@ -39,6 +40,8 @@ Automatically convert a PNG, BMP, JPEG, GIF or TIFF image to vector paths.
       --stamp-smoothness <1..12>   Vector contour smoothness (default: 4).
       --stamp-curve-complexity <1..12>  Bezier curve complexity (default: 8).
       --stamp-alphamax <0.0..1.34> Corner smoothing threshold (default: 1.00).
+      --stamp-smooth-step <0..64>  Max leg size in px for full alphamax smoothing (default: 4).
+      --no-stamp-subpixel          Disable grayscale subpixel edge snapping.
       --stamp-opttolerance <0.0..1.0>  Curve optimization tolerance (default: 0.20).
       --stamp-regions <path>       JSON array of independent StampRegion definitions.
       --pdf-page <n>               1-based PDF page index (default: 1).

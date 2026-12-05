@@ -112,7 +112,7 @@ fn parse_f64_arg(args:&Arguments,name:&str,default:f64,min:f64,max:f64)->Result<
     Ok(v)
 }
 pub fn vectorize(args:&[String])->Result<()>{
-    let args=Arguments::parse(args,&["output","format","filename","edits","profile","profiles-file","recent-file","recent-index","scale","layout","dxf-mode","stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-adaptive-block","stamp-adaptive-bias","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing","stamp-smoothness","stamp-curve-complexity","stamp-alphamax","stamp-opttolerance","stamp-regions","pdf-page","pdf-dpi"],&["force","flatten","thin-stroke","compact","shrink-source","stamp","stamp-invert","stamp-preserve-details","stamp-adaptive"])?;
+    let args=Arguments::parse(args,&["output","format","filename","edits","profile","profiles-file","recent-file","recent-index","scale","layout","dxf-mode","stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-adaptive-block","stamp-adaptive-bias","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing","stamp-smoothness","stamp-curve-complexity","stamp-alphamax","stamp-smooth-step","stamp-opttolerance","stamp-regions","pdf-page","pdf-dpi"],&["force","flatten","thin-stroke","compact","shrink-source","stamp","stamp-invert","stamp-preserve-details","stamp-adaptive","stamp-subpixel","no-stamp-subpixel"])?;
     if args.positionals.len()!=1{return Err("Choose exactly one input image. Use vectorize --help for syntax.".into())}
     let input=&args.positionals[0];
     if input=="-"&&args.get("filename").is_none_or(str::is_empty){return Err("Binary stdin requires --filename with the source image name.".into())}
@@ -138,8 +138,8 @@ pub fn vectorize(args:&[String])->Result<()>{
     let (mut recent,recent_replay)=recent_store(&args)?;let choice=profile(&args)?;let encoded=read_bytes(input)?;
     let pdf_page=parse_i32_arg(&args,"pdf-page",1,1,10000)? as usize - 1;
     let pdf_dpi=parse_i32_arg(&args,"pdf-dpi",300,72,1200)? as u32;
-    let stamp_requested=args.flag("stamp")||args.flag("stamp-invert")||args.flag("stamp-preserve-details")||args.flag("stamp-adaptive")
-        ||["stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-regions","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing"].iter().any(|k|args.get(k).is_some());
+    let stamp_requested=args.flag("stamp")||args.flag("stamp-invert")||args.flag("stamp-preserve-details")||args.flag("stamp-adaptive")||args.flag("no-stamp-subpixel")
+        ||["stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-smooth-step","stamp-regions","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing"].iter().any(|k|args.get(k).is_some());
     if stamp_requested{
         if bitmap.is_some()&&format!="png"{return Err("Stamp mode supports SVG and transparent PNG output.".into());}
         if bitmap.is_none()&&format!="svg"{return Err("Stamp mode supports SVG and transparent PNG output.".into());}
@@ -149,6 +149,7 @@ pub fn vectorize(args:&[String])->Result<()>{
             minimum_component_pixels:parse_i32_arg(&args,"stamp-min-pixels",0,0,1_000_000)? as usize,
             invert:args.flag("stamp-invert"),
             thickness_pixels:parse_i32_arg(&args,"stamp-thickness",0,-32,32)?,
+            uniform_stroke_width:parse_i32_arg(&args,"stamp-uniform-stroke",0,-1,32)?,
             preserve_small_details:args.flag("stamp-preserve-details"),
             adaptive_threshold:args.flag("stamp-adaptive"),
             adaptive_block_size:if block%2==0{block+1}else{block},
@@ -161,6 +162,8 @@ pub fn vectorize(args:&[String])->Result<()>{
         };
         let vector_options=StampVectorOptions{
             alphamax:parse_f64_arg(&args,"stamp-alphamax",1.0,0.0,1.334)?,
+            smooth_max_step:parse_f64_arg(&args,"stamp-smooth-step",4.0,0.0,64.0)?,
+            subpixel_snap:!args.flag("no-stamp-subpixel"),
             opttolerance:parse_f64_arg(&args,"stamp-opttolerance",0.2,0.0,1.0)?,
             smoothness:parse_i32_arg(&args,"stamp-smoothness",4,1,12)?,
             curve_complexity:parse_i32_arg(&args,"stamp-curve-complexity",8,1,12)?,

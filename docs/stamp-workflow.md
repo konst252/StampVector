@@ -18,7 +18,8 @@ Turn monochrome and near-monochrome raster artwork into a clean, black, transpar
 
 - Brightness threshold for converting gray pixels to black/white (`stamp_trace::prepare_stamp_bgra`, default `115` ≈ Inkscape `0.450`).
 - Speckle removal (`turdsize`, default `2`), with `preserve_small_details` so punctuation and small lettering details near strokes are kept while distant noise specks are removed.
-- Fast pure-Rust Potrace vectorization (`potrace::trace_binary_potrace`) with Inkscape-compatible controls: `alphamax` corner smoothing (`0.00–1.34`, default `1.00`) and `opttolerance` curve optimization (`0.00–1.00`, default `0.20`).
+- Fast pure-Rust Potrace vectorization (`potrace::trace_binary_potrace_guided`) with Inkscape-compatible controls: `alphamax` corner smoothing (`0.00–1.34`, default `1.00`), `smooth_max_step` (`0..16` px, default `4`, smoothing tiny jagged steps while preserving large sharp font/frame corners), `subpixel_snap` (default `true`, snapping polygon vertices onto continuous grayscale edges), and `opttolerance` curve optimization (`0.00–1.00`, default `0.20`).
+- Optional per-region or global uniform stroke equalization (`uniform_stroke_width`: `0` = off, `-1` = auto median, `2..32` = target stroke px) via Zhang-Suen topological thinning + Euclidean distance reconstruction on the active ink bounding box.
 - Invert source.
 - Element-width correction (expand/shrink filled black regions) implemented via O(W×H) exact squared Euclidean distance transform in source pixels (`-32..=32` in engine, `-16..=16` in StampVector UI).
 - Opt-in additional filters available in the engine/CLI: local integral-image adaptive thresholding, median background denoise, contrast, sharpening, broken-line repair (morphological closing), and binary contour smoothing.

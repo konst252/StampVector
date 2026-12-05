@@ -125,14 +125,16 @@ enum SliderKey {
     Threshold,
     MinPixels,
     Alphamax,
+    SmoothStep,
     Opttolerance,
     Thickness,
+    UniformStroke,
     OverlayOpacity,
 }
 
 impl SliderKey {
     fn is_raster_only(self) -> bool {
-        matches!(self, Self::Threshold | Self::MinPixels | Self::Thickness)
+        matches!(self, Self::Threshold | Self::MinPixels | Self::Thickness | Self::UniformStroke)
     }
 }
 
@@ -174,6 +176,7 @@ enum HitAction {
     ToggleIsolateRegion,
     ZoomToRegion(u64),
     ToggleInvert,
+    ToggleSubpixelSnap,
     ToggleAdvanced,
     StepOption(SliderKey, i32),
     Slider(SliderKey, i32, i32),
@@ -358,27 +361,41 @@ impl AppState {
         self.request_trace(true);
     }
 
-    fn active_options(&self) -> (StampTraceOptions, f64, f64) {
+    fn active_options(&self) -> (StampTraceOptions, f64, f64, f64, bool) {
         if let Some(id) = self.selected_region {
             if let Some(r) = self.regions.iter().find(|r| r.id == id) {
                 return (
                     r.options,
                     r.alphamax.unwrap_or(self.vector_options.alphamax),
                     r.opttolerance.unwrap_or(self.vector_options.opttolerance),
+                    r.smooth_max_step.unwrap_or(self.vector_options.smooth_max_step),
+                    r.subpixel_snap.unwrap_or(self.vector_options.subpixel_snap),
                 );
             }
         }
-        (self.options, self.vector_options.alphamax, self.vector_options.opttolerance)
+        (
+            self.options,
+            self.vector_options.alphamax,
+            self.vector_options.opttolerance,
+            self.vector_options.smooth_max_step,
+            self.vector_options.subpixel_snap,
+        )
     }
 
     fn slider_value(&self, key: SliderKey) -> i32 {
-        let (opts, alphamax, opttol) = self.active_options();
+        let (opts, alphamax, opttol, smooth_step, _) = self.active_options();
         match key {
             SliderKey::Threshold => opts.threshold as i32,
             SliderKey::MinPixels => opts.minimum_component_pixels as i32,
             SliderKey::Alphamax => (alphamax * 100.0).round() as i32,
+            SliderKey::SmoothStep => smooth_step.round() as i32,
             SliderKey::Opttolerance => (opttol * 100.0).round() as i32,
             SliderKey::Thickness => opts.thickness_pixels,
+            SliderKey::UniformStroke => match opts.uniform_stroke_width {
+                ..=-1 => 1,
+                0 => 0,
+                n => n.clamp(2, 24),
+            },
             SliderKey::OverlayOpacity => (self.overlay_opacity * 100.0).round() as i32,
         }
     }
@@ -388,14 +405,21 @@ impl AppState {
             self.overlay_opacity = (val.clamp(0, 100) as f32) / 100.0;
             return;
         }
+        let decode_uniform = |v: i32| match v.clamp(0, 24) {
+            0 => 0,
+            1 => -1,
+            n => n,
+        };
         if let Some(id) = self.selected_region {
             if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
                 match key {
                     SliderKey::Threshold => r.options.threshold = val.clamp(0, 255) as u8,
                     SliderKey::MinPixels => r.options.minimum_component_pixels = val.clamp(0, 100) as usize,
                     SliderKey::Alphamax => r.alphamax = Some((val.clamp(0, 134) as f64) / 100.0),
+                    SliderKey::SmoothStep => r.smooth_max_step = Some(val.clamp(0, 16) as f64),
                     SliderKey::Opttolerance => r.opttolerance = Some((val.clamp(0, 100) as f64) / 100.0),
                     SliderKey::Thickness => r.options.thickness_pixels = val.clamp(-16, 16),
+                    SliderKey::UniformStroke => r.options.uniform_stroke_width = decode_uniform(val),
                     SliderKey::OverlayOpacity => {}
                 }
                 return;
@@ -405,8 +429,10 @@ impl AppState {
             SliderKey::Threshold => self.options.threshold = val.clamp(0, 255) as u8,
             SliderKey::MinPixels => self.options.minimum_component_pixels = val.clamp(0, 100) as usize,
             SliderKey::Alphamax => self.vector_options.alphamax = (val.clamp(0, 134) as f64) / 100.0,
+            SliderKey::SmoothStep => self.vector_options.smooth_max_step = val.clamp(0, 16) as f64,
             SliderKey::Opttolerance => self.vector_options.opttolerance = (val.clamp(0, 100) as f64) / 100.0,
             SliderKey::Thickness => self.options.thickness_pixels = val.clamp(-16, 16),
+            SliderKey::UniformStroke => self.options.uniform_stroke_width = decode_uniform(val),
             SliderKey::OverlayOpacity => {}
         }
     }
@@ -831,6 +857,18 @@ impl AppState {
                     }
                 } else {
                     self.options.invert = !self.options.invert;
+                }
+                self.push_history();
+                self.request_trace(true);
+            }
+            HitAction::ToggleSubpixelSnap => {
+                if let Some(id) = self.selected_region {
+                    if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
+                        let cur = r.subpixel_snap.unwrap_or(self.vector_options.subpixel_snap);
+                        r.subpixel_snap = Some(!cur);
+                    }
+                } else {
+                    self.vector_options.subpixel_snap = !self.vector_options.subpixel_snap;
                 }
                 self.push_history();
                 self.request_trace(true);
@@ -1283,40 +1321,40 @@ impl AppState {
         draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ТРАССИРОВКА (КАК В INKSCAPE)", MUTED, DT_LEFT | DT_SINGLELINE);
         y += 20;
 
-        let (opts, alphamax, opttol) = self.active_options();
+        let (opts, alphamax, opttol, smooth_step, subpixel_snap) = self.active_options();
         let thr_val = format!("{:.3}", opts.threshold as f64 / 255.0).replace('.', ",");
         y = self.draw_slider(next_id, hover, rx, y, pw, "Порог яркости", &thr_val, SliderKey::Threshold, 0, 255, 2);
 
-        // Invert checkbox
-        {
-            let bw = self.backbuffer.width;
-            let bh = self.backbuffer.height;
-            let row_rect = Rect::new(rx, y, pw, 26);
-            let hovered = hover == Some(*next_id);
-            let buf = self.backbuffer.pixels_mut();
-            rounded_rect(buf, bw, bh, row_rect, 5.0, if hovered { CONTROL_HOVER } else { CONTROL }, Some(CONTROL_BORDER));
-            let chk = Rect::new(rx + 8, y + 6, 14, 14);
-            rounded_rect(buf, bw, bh, chk, 3.0, if opts.invert { ACCENT } else { SURFACE }, Some(if opts.invert { ACCENT } else { CONTROL_BORDER }));
-            if opts.invert {
-                fill_rect(buf, bw, bh, Rect::new(chk.x + 4, chk.y + 4, 6, 6), 0xffffff);
-            }
-            self.hits.push(HitItem { id: *next_id, rect: row_rect, action: HitAction::ToggleInvert, enabled: true, cursor: IDC_HAND });
-            *next_id += 1;
-        }
-        draw_text(mem_dc, self.fonts.regular, Rect::new(rx + 28, y, pw - 34, 26), "Обратить изображение", TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        y += 32;
+        y = self.draw_checkbox(next_id, hover, rx, y, pw, "Обратить изображение", opts.invert, HitAction::ToggleInvert);
+        y = self.draw_checkbox(next_id, hover, rx, y, pw, "Точная граница (субпикс.)", subpixel_snap, HitAction::ToggleSubpixelSnap);
 
         let alp_val = format!("{alphamax:.2}").replace('.', ",");
         y = self.draw_slider(next_id, hover, rx, y, pw, "Сглаживание углов", &alp_val, SliderKey::Alphamax, 0, 134, 5);
 
+        let step_i = smooth_step.round() as i32;
+        let step_val = if step_i <= 0 { "Все".into() } else { format!("≤{step_i} пикс") };
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Шаг сглаживания (зубцы)", &step_val, SliderKey::SmoothStep, 0, 16, 1);
+
         let thk_val = format!("{:+}", opts.thickness_pixels);
         y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий (пикс.)", &thk_val, SliderKey::Thickness, -16, 16, 1);
 
-        let adv_label = if self.show_advanced { "Дополнительно (скрыть) ▾" } else { "Дополнительно (Пятна / Оптим.) ▸" };
+        let uni_val = match opts.uniform_stroke_width {
+            ..=-1 => "Авто".into(),
+            0 => "Выкл".into(),
+            n => format!("{n} пикс"),
+        };
+        if self.selected_region.is_some() {
+            y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина штриха", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
+        }
+
+        let adv_label = if self.show_advanced { "Дополнительно (скрыть) ▾" } else { "Дополнительно ▸" };
         self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 24), adv_label, true, self.show_advanced, false, HitAction::ToggleAdvanced);
         y += 30;
 
         if self.show_advanced {
+            if self.selected_region.is_none() {
+                y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина штриха", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
+            }
             let spk_val = format!("{}", opts.minimum_component_pixels);
             y = self.draw_slider(next_id, hover, rx, y, pw, "Пятна (мин. пикс.)", &spk_val, SliderKey::MinPixels, 0, 100, 1);
 
@@ -1432,6 +1470,38 @@ impl AppState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn draw_checkbox(
+        &mut self,
+        next_id: &mut u32,
+        hover: Option<u32>,
+        x: i32,
+        y: i32,
+        pw: i32,
+        label: &str,
+        checked: bool,
+        action: HitAction,
+    ) -> i32 {
+        let id = *next_id;
+        *next_id += 1;
+        let row_rect = Rect::new(x, y, pw, 25);
+        let hovered = hover == Some(id);
+        let bw = self.backbuffer.width;
+        let bh = self.backbuffer.height;
+        {
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw, bh, row_rect, 5.0, if hovered { CONTROL_HOVER } else { CONTROL }, Some(CONTROL_BORDER));
+            let chk = Rect::new(x + 8, y + 6, 13, 13);
+            rounded_rect(buf, bw, bh, chk, 3.0, if checked { ACCENT } else { SURFACE }, Some(if checked { ACCENT } else { CONTROL_BORDER }));
+            if checked {
+                fill_rect(buf, bw, bh, Rect::new(chk.x + 3, chk.y + 3, 7, 7), 0xffffff);
+            }
+        }
+        draw_text(self.backbuffer.mem_dc, self.fonts.regular, Rect::new(x + 26, y, pw - 32, 25), label, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.hits.push(HitItem { id, rect: row_rect, action, enabled: true, cursor: IDC_HAND });
+        y + 29
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn draw_slider(
         &mut self,
         next_id: &mut u32,
@@ -1490,8 +1560,10 @@ fn slider_bounds(key: SliderKey) -> (i32, i32) {
         SliderKey::Threshold => (0, 255),
         SliderKey::MinPixels => (0, 100),
         SliderKey::Alphamax => (0, 134),
+        SliderKey::SmoothStep => (0, 16),
         SliderKey::Opttolerance => (0, 100),
         SliderKey::Thickness => (-16, 16),
+        SliderKey::UniformStroke => (0, 24),
         SliderKey::OverlayOpacity => (0, 100),
     }
 }
@@ -1894,6 +1966,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             options: app.options,
                             alphamax: Some(app.vector_options.alphamax),
                             opttolerance: Some(app.vector_options.opttolerance),
+                            smooth_max_step: Some(app.vector_options.smooth_max_step),
+                            subpixel_snap: Some(app.vector_options.subpixel_snap),
                             smoothness: None,
                             curve_complexity: None,
                             detect_corners: None,

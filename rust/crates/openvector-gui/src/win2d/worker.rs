@@ -325,6 +325,10 @@ fn scale_regions_for_proxy(regions: &[StampRegion], full_w: usize, full_h: usize
                 let thk = (r.options.thickness_pixels as f64 * sx).round() as i32;
                 scaled.options.thickness_pixels = thk.clamp(-32, 32);
             }
+            if r.options.uniform_stroke_width > 0 {
+                let usw = (r.options.uniform_stroke_width as f64 * sx).round() as i32;
+                scaled.options.uniform_stroke_width = usw.clamp(1, 32);
+            }
             scaled
         })
         .collect()
@@ -346,6 +350,10 @@ fn run_trace(
         if options.thickness_pixels != 0 && source.proxy_w != source.width {
             let t = (options.thickness_pixels as f64 * sx).round() as i32;
             proxy_opts.thickness_pixels = if t == 0 { options.thickness_pixels.signum() } else { t.clamp(-32, 32) };
+        }
+        if options.uniform_stroke_width > 0 && source.proxy_w != source.width {
+            let u = (options.uniform_stroke_width as f64 * sx).round() as i32;
+            proxy_opts.uniform_stroke_width = u.clamp(1, 32);
         }
         let proxy_regions = scale_regions_for_proxy(regions, source.width, source.height, source.proxy_w, source.proxy_h);
         let black = prepare_mask_from_luma_with_regions(

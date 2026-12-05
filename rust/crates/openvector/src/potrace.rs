@@ -14,6 +14,9 @@ pub struct PotraceConfig {
     pub turdsize: usize,
     /// Corner threshold in [0.0, 1.334] (Inkscape "Сглаживание углов", default 1.0).
     pub alphamax: f64,
+    /// Only apply full `alphamax` smoothing to corners whose shorter leg <= `smooth_max_step` px
+    /// (0.0 = apply uniformly to all corners like classic Potrace).
+    pub smooth_max_step: f64,
     /// Merge consecutive smooth Bezier segments within `opttolerance`.
     pub opticurve: bool,
     /// Curve optimization tolerance in [0.0, 1.0] (Inkscape "Оптимизация", default 0.2).
@@ -25,10 +28,20 @@ impl Default for PotraceConfig {
         Self {
             turdsize: 2,
             alphamax: 1.0,
+            smooth_max_step: 0.0,
             opticurve: true,
             opttolerance: 0.2,
         }
     }
+}
+
+/// Original grayscale luminance map used for subpixel boundary alignment (`L(x, y) == threshold`).
+#[derive(Clone, Copy)]
+pub struct LumaEdgeGuide<'a> {
+    pub width: usize,
+    pub height: usize,
+    pub lum: &'a [u8],
+    pub threshold: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,16 +84,36 @@ pub fn trace_binary_potrace(
     black: &[bool],
     config: PotraceConfig,
 ) -> Result<FittedGeometry, String> {
+    trace_binary_potrace_guided(width, height, black, config, None)
+}
+
+/// Trace a binary mask with optional subpixel grayscale edge snapping against `luma_guide`.
+pub fn trace_binary_potrace_guided(
+    width: usize,
+    height: usize,
+    black: &[bool],
+    config: PotraceConfig,
+    luma_guide: Option<LumaEdgeGuide<'_>>,
+) -> Result<FittedGeometry, String> {
     if width == 0 || height == 0 || width.checked_mul(height) != Some(black.len()) {
         return Err("Potrace requires a non-empty binary mask matching width * height.".into());
     }
     let alphamax = config.alphamax.clamp(0.0, 1.334);
     let opttolerance = config.opttolerance.clamp(0.0, 1.0);
+    let smooth_max_step = config.smooth_max_step.clamp(0.0, 64.0);
+    let guide = luma_guide.filter(|g| g.width == width && g.height == height && g.lum.len() == width * height);
 
     let raw_loops = decompose_paths(width, height, black, config.turdsize);
     let mut traced = Vec::with_capacity(raw_loops.len());
     for raw in raw_loops {
-        if let Some(loop_curves) = vectorize_grid_loop(&raw, alphamax, config.opticurve, opttolerance) {
+        if let Some(loop_curves) = vectorize_grid_loop(
+            &raw,
+            alphamax,
+            smooth_max_step,
+            config.opticurve,
+            opttolerance,
+            guide.as_ref(),
+        ) {
             traced.push(loop_curves);
         }
     }
@@ -287,8 +320,10 @@ fn cyclic(a: i32, b: i32, c: i32) -> bool {
 fn vectorize_grid_loop(
     raw: &RawLoop,
     alphamax: f64,
+    smooth_max_step: f64,
     opticurve: bool,
     opttolerance: f64,
+    luma_guide: Option<&LumaEdgeGuide<'_>>,
 ) -> Option<TracedLoop> {
     let n = raw.pts.len();
     if n < 4 {
@@ -537,7 +572,16 @@ fn vectorize_grid_loop(
         q[j] = optimize_vertex_in_box(vx, vy, ctr[i], dir[i], ctr[j], dir[j]);
     }
 
-    // 5. Smooth corners (`smooth`) using Potrace's L-inf box distance + `alphamax`.
+    // 4b. Subpixel grayscale edge snapping: slide vertices along local luminance gradient toward `L == threshold`.
+    if let Some(guide) = luma_guide {
+        for j in 0..m {
+            let vx = pt[po[j]].x as f64;
+            let vy = pt[po[j]].y as f64;
+            q[j] = snap_vertex_to_luma(q[j], vx, vy, guide);
+        }
+    }
+
+    // 5. Smooth corners (`smooth`) using Potrace's L-inf box distance + `alphamax` + optional step-size limit.
     let mut curve: Vec<CurveTag> = Vec::with_capacity(m);
     for i in 0..m {
         let j = (i + 1) % m;
@@ -554,7 +598,17 @@ fn vectorize_grid_loop(
         } else {
             4.0 / 3.0
         };
-        if alpha >= alphamax {
+        let local_alphamax = if smooth_max_step > 0.0 {
+            let leg = ddist(q[i], q[j]).min(ddist(q[j], q[k]));
+            if leg > smooth_max_step {
+                alphamax.min(0.75)
+            } else {
+                alphamax
+            }
+        } else {
+            alphamax
+        };
+        if alpha >= local_alphamax {
             curve.push(CurveTag::Corner(q[j], p4));
         } else {
             let a_clamped = alpha.clamp(0.55, 1.0);
@@ -577,6 +631,51 @@ fn vectorize_grid_loop(
         bbox: raw.bbox,
         segments,
     })
+}
+
+fn sample_luma_and_grad(guide: &LumaEdgeGuide<'_>, x: f64, y: f64) -> (f64, f64, f64) {
+    let fx = (x - 0.5).clamp(0.0, (guide.width - 1) as f64);
+    let fy = (y - 0.5).clamp(0.0, (guide.height - 1) as f64);
+    let x0 = (fx.floor() as usize).min(guide.width.saturating_sub(2));
+    let y0 = (fy.floor() as usize).min(guide.height.saturating_sub(2));
+    let x1 = (x0 + 1).min(guide.width - 1);
+    let y1 = (y0 + 1).min(guide.height - 1);
+    let tx = (fx - x0 as f64).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f64).clamp(0.0, 1.0);
+
+    let l00 = guide.lum[y0 * guide.width + x0] as f64;
+    let l10 = guide.lum[y0 * guide.width + x1] as f64;
+    let l01 = guide.lum[y1 * guide.width + x0] as f64;
+    let l11 = guide.lum[y1 * guide.width + x1] as f64;
+
+    let top = l00 + tx * (l10 - l00);
+    let bot = l01 + tx * (l11 - l01);
+    let val = top + ty * (bot - top);
+    let gx = (1.0 - ty) * (l10 - l00) + ty * (l11 - l01);
+    let gy = (1.0 - tx) * (l01 - l00) + tx * (l11 - l10);
+    (val, gx, gy)
+}
+
+fn snap_vertex_to_luma(mut p: DPoint, vx: f64, vy: f64, guide: &LumaEdgeGuide<'_>) -> DPoint {
+    if guide.width < 2 || guide.height < 2 {
+        return p;
+    }
+    let target = guide.threshold as f64;
+    let min_x = (vx - 0.48).max(0.0);
+    let max_x = (vx + 0.48).min(guide.width as f64);
+    let min_y = (vy - 0.48).max(0.0);
+    let max_y = (vy + 0.48).min(guide.height as f64);
+    for _ in 0..2 {
+        let (val, gx, gy) = sample_luma_and_grad(guide, p.x, p.y);
+        let g2 = gx * gx + gy * gy;
+        if g2 < 25.0 {
+            break;
+        }
+        let step = ((target - val) / g2).clamp(-0.35, 0.35);
+        p.x = (p.x + step * gx).clamp(min_x, max_x);
+        p.y = (p.y + step * gy).clamp(min_y, max_y);
+    }
+    p
 }
 
 fn ddenom(p0: DPoint, p2: DPoint) -> f64 {
@@ -947,5 +1046,73 @@ mod tests {
         let svg = export_stamp_svg(&VectorOutputInput::new(&geometry, 10, 10)).unwrap();
         assert_eq!(svg.matches("<path ").count(), 0);
         assert!(svg.contains("</svg>"));
+    }
+
+    #[test]
+    fn smooth_max_step_keeps_large_corner_sharp_while_smoothing_tiny_step() {
+        // L-shape with long 16px legs plus a tiny 1px notch on top edge.
+        let w = 24usize;
+        let h = 24usize;
+        let mut mask = vec![false; w * h];
+        for y in 4..20 {
+            for x in 4..20 {
+                mask[y * w + x] = true;
+            }
+        }
+        // Carve 1px notch on top-left interior edge so a tiny step exists alongside large corners.
+        mask[4 * w + 10] = false;
+
+        let sharp_large = trace_binary_potrace(
+            w,
+            h,
+            &mask,
+            PotraceConfig {
+                turdsize: 0,
+                alphamax: 1.334,
+                smooth_max_step: 3.0,
+                opticurve: false,
+                opttolerance: 0.0,
+            },
+        )
+        .unwrap();
+        let all_rounded = trace_binary_potrace(
+            w,
+            h,
+            &mask,
+            PotraceConfig {
+                turdsize: 0,
+                alphamax: 1.334,
+                smooth_max_step: 0.0,
+                opticurve: false,
+                opttolerance: 0.0,
+            },
+        )
+        .unwrap();
+        // Large corners stay straight edges when `smooth_max_step = 3.0` instead of turning all into cubics.
+        assert!(sharp_large.cubics.len() < all_rounded.cubics.len());
+    }
+
+    #[test]
+    fn subpixel_edge_snap_aligns_boundary_between_pixels() {
+        let w = 12usize;
+        let h = 12usize;
+        let mut lum = vec![255u8; w * h];
+        for y in 3..9 {
+            for x in 3..9 {
+                lum[y * w + x] = if x == 3 || x == 8 || y == 3 || y == 8 { 140 } else { 0 };
+            }
+        }
+        // With threshold = 160, the continuous boundary sits partway inside the outer 140..255 gray transition.
+        let mask_low: Vec<bool> = lum.iter().map(|&v| v <= 160).collect();
+        let snapped = trace_binary_potrace_guided(
+            w,
+            h,
+            &mask_low,
+            PotraceConfig { turdsize: 0, alphamax: 1.0, smooth_max_step: 0.0, opticurve: false, opttolerance: 0.0 },
+            Some(LumaEdgeGuide { width: w, height: h, lum: &lum, threshold: 160 }),
+        )
+        .unwrap();
+        let min_x = snapped.nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+        assert!(min_x > 2.9 && min_x < 3.45, "expected subpixel snapped left edge, got {min_x}");
     }
 }
