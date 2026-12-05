@@ -1324,9 +1324,10 @@ impl OpenVectorApp {
         let paths = self.show_paths;
         let overlay_color = self.stamp.overlay_color;
         let overlay_opacity = self.stamp.overlay_opacity;
+        let has_overlay_raster = overlay_raster.is_some();
         // Draw vector paths on CPU ONLY when user explicitly turns on "Показать контуры",
         // or when raster overlay texture is absent; otherwise use fast 60fps GPU image quads.
-        let paint_paths_needed = vectors.is_some() && (paths || (overlay_mode && overlay_raster.is_none()));
+        let paint_paths_needed = vectors.is_some() && (paths || (overlay_mode && !has_overlay_raster));
         let measure = cx.entity().downgrade();
 
         let paint = canvas(
@@ -1353,7 +1354,7 @@ impl OpenVectorApp {
             move |bounds, _, window, _| {
                 if paint_paths_needed {
                     if let Some(scene) = vectors {
-                        if overlay_mode && overlay_raster.is_none() {
+                        if overlay_mode && !has_overlay_raster {
                             scene.paint_overlay(bounds, &paint_view, overlay_color, overlay_opacity, paths, window);
                         } else if paths {
                             scene.paint(bounds, &paint_view, true, false, window);
