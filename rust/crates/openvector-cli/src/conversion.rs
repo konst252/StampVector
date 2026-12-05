@@ -107,7 +107,7 @@ fn parse_i32_arg(args:&Arguments,name:&str,default:i32,min:i32,max:i32)->Result<
 }
 fn parse_f64_arg(args:&Arguments,name:&str,default:f64,min:f64,max:f64)->Result<f64>{
     let Some(raw)=args.get(name) else{return Ok(default)};
-    let v=raw.trim().replace(',','.').parse::<f64>().map_err(|_|format!("--{name} must be a number from {min} through {max}."))?;
+    let v=raw.trim().replace(',',".").parse::<f64>().map_err(|_|format!("--{name} must be a number from {min} through {max}."))?;
     if !v.is_finite()||!(min..=max).contains(&v){return Err(format!("--{name} must be a number from {min} through {max}."));}
     Ok(v)
 }
