@@ -101,7 +101,7 @@ const PAPER_BORDER: u32 = 0xcbd5e1;
 const DANGER: u32 = 0xef4444;
 
 const HEADER_H: i32 = 46;
-const FOOTER_H: i32 = 26;
+const FOOTER_H: i32 = 28;
 const LEFT_W: i32 = 216;
 const SPLITTER_W: i32 = 5;
 
@@ -283,7 +283,7 @@ impl AppState {
             backbuffer: BackBuffer::new(),
             client_w: 1280,
             client_h: 800,
-            panel_width: 272,
+            panel_width: 292,
             source: None,
             result_w: 0,
             result_h: 0,
@@ -1150,7 +1150,11 @@ impl AppState {
         let draw_contours = self.show_paths && (self.compare_mode != CompareMode::SideBySide || pane_idx == 1);
         if draw_contours {
             if let Some(geo) = &self.geometry {
-                let stroke = if overlay_mode { self.overlay_color } else { ACCENT };
+                let stroke = if overlay_mode {
+                    if self.overlay_color == 0x000000 { 0xef4444 } else { self.overlay_color }
+                } else {
+                    ACCENT
+                };
                 paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, stroke);
             }
         }
@@ -1333,10 +1337,10 @@ impl AppState {
 
         let step_i = smooth_step.round() as i32;
         let step_val = if step_i <= 0 { "Все".into() } else { format!("≤{step_i} пикс") };
-        y = self.draw_slider(next_id, hover, rx, y, pw, "Шаг сглаживания (зубцы)", &step_val, SliderKey::SmoothStep, 0, 16, 1);
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Шаг зубцов (пикс.)", &step_val, SliderKey::SmoothStep, 0, 16, 1);
 
         let thk_val = format!("{:+}", opts.thickness_pixels);
-        y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий (пикс.)", &thk_val, SliderKey::Thickness, -16, 16, 1);
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий", &thk_val, SliderKey::Thickness, -16, 16, 1);
 
         let uni_val = match opts.uniform_stroke_width {
             ..=-1 => "Авто".into(),
@@ -1344,7 +1348,7 @@ impl AppState {
             n => format!("{n} пикс"),
         };
         if self.selected_region.is_some() {
-            y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина штриха", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
+            y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
         }
 
         let adv_label = if self.show_advanced { "Дополнительно (скрыть) ▾" } else { "Дополнительно ▸" };
@@ -1353,7 +1357,7 @@ impl AppState {
 
         if self.show_advanced {
             if self.selected_region.is_none() {
-                y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина штриха", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
+                y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
             }
             let spk_val = format!("{}", opts.minimum_component_pixels);
             y = self.draw_slider(next_id, hover, rx, y, pw, "Пятна (мин. пикс.)", &spk_val, SliderKey::MinPixels, 0, 100, 1);
@@ -1517,10 +1521,10 @@ impl AppState {
         step: i32,
     ) -> i32 {
         let mem_dc = self.backbuffer.mem_dc;
-        draw_text(mem_dc, self.fonts.regular, Rect::new(x, y, w - 102, 22), label, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        self.draw_btn(next_id, hover, Rect::new(x + w - 98, y + 1, 22, 20), "-", true, false, false, HitAction::StepOption(key, -step));
-        draw_text(mem_dc, self.fonts.mono, Rect::new(x + w - 74, y + 1, 50, 20), value_text, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        self.draw_btn(next_id, hover, Rect::new(x + w - 22, y + 1, 22, 20), "+", true, false, false, HitAction::StepOption(key, step));
+        draw_text(mem_dc, self.fonts.regular, Rect::new(x, y, w - 92, 22), label, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.draw_btn(next_id, hover, Rect::new(x + w - 90, y + 1, 20, 20), "-", true, false, false, HitAction::StepOption(key, -step));
+        draw_text(mem_dc, self.fonts.mono, Rect::new(x + w - 68, y + 1, 46, 20), value_text, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(x + w - 20, y + 1, 20, 20), "+", true, false, false, HitAction::StepOption(key, step));
 
         let track_r = Rect::new(x, y + 25, w, 16);
         let val = self.slider_value(key).clamp(min, max);

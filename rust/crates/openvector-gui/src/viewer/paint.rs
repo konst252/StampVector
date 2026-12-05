@@ -69,7 +69,7 @@ impl Scene {
             let passes = if stroke_outline { &[false, true][..] } else { &[false][..] };
             for &stroke in passes {
                 let mut builder = if stroke {
-                    PathBuilder::stroke(px(1.2))
+                    PathBuilder::stroke(px(2.0))
                 } else {
                     PathBuilder::fill().with_style(gpui::PathStyle::Fill(gpui::FillOptions::even_odd()))
                 };

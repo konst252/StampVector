@@ -590,8 +590,8 @@ fn vectorize_grid_loop(
         let denom = ddenom(q[i], q[k]);
         let alpha = if denom.abs() > 1e-9 {
             let d = (dpara(q[i], q[j], q[k]) / denom).abs();
-            if d > 0.5 {
-                (4.0 / 3.0) * (d - 0.5) / d
+            if d > 1.0 {
+                (4.0 / 3.0) * (1.0 - 1.0 / d)
             } else {
                 0.0
             }
@@ -599,8 +599,20 @@ fn vectorize_grid_loop(
             4.0 / 3.0
         };
         let local_alphamax = if smooth_max_step > 0.0 {
-            let leg = ddist(q[i], q[j]).min(ddist(q[j], q[k]));
-            if leg > smooth_max_step {
+            let v1x = q[j].x - q[i].x;
+            let v1y = q[j].y - q[i].y;
+            let v2x = q[k].x - q[j].x;
+            let v2y = q[k].y - q[j].y;
+            let l1 = (v1x * v1x + v1y * v1y).sqrt();
+            let l2 = (v2x * v2x + v2y * v2y).sqrt();
+            let leg = l1.min(l2);
+            let cos_turn = if l1 > 1e-9 && l2 > 1e-9 {
+                (v1x * v2x + v1y * v2y) / (l1 * l2)
+            } else {
+                -1.0
+            };
+            // Only preserve sharp corners on large turns (>~38 deg); keep gentle curve arcs smooth.
+            if leg > smooth_max_step && cos_turn < 0.78 {
                 alphamax.min(0.75)
             } else {
                 alphamax
@@ -618,9 +630,10 @@ fn vectorize_grid_loop(
         }
     }
 
-    // 6. Curve optimization (`opticurve`) merging smooth consecutive Beziers.
+    // 6. Curve optimization (`opticurve`): 2-pass Bezier merging for smoother sweeping arches.
     let segments = if opticurve && opttolerance > 0.0 {
-        optimize_curves(&curve, opttolerance)
+        let pass1 = optimize_curves(&curve, opttolerance * 0.65);
+        optimize_curves(&pass1, opttolerance * 0.65)
     } else {
         curve
     };
