@@ -505,7 +505,7 @@ fn vectorize_grid_loop(
         return None;
     }
 
-    // 4. Adjust polygon vertices (`adjust_vertices`) via least-squares edge lines.
+    // 4. Adjust polygon vertices (`adjust_vertices`) via least-squares edge lines + quadform box clamp.
     let mut ctr = vec![DPoint::new(0.0, 0.0); m];
     let mut dir = vec![DPoint::new(0.0, 0.0); m];
     for i in 0..m {
@@ -513,30 +513,17 @@ fn vectorize_grid_loop(
         if j < po[i] {
             j += n;
         }
-        let mut k = po[i];
-        let mut l = j;
-        if l - k >= 4 {
-            let (c, d) = point_slope(pt, &sums, x0, y0, k, l);
-            ctr[i] = c;
-            dir[i] = d;
-        } else {
-            let p0 = DPoint::new(pt[k % n].x as f64, pt[k % n].y as f64);
-            let p1 = DPoint::new(pt[l % n].x as f64, pt[l % n].y as f64);
-            ctr[i] = DPoint::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
-            let dx = p1.x - p0.x;
-            let dy = p1.y - p0.y;
-            let len = (dx * dx + dy * dy).sqrt().max(1e-9);
-            dir[i] = DPoint::new(dx / len, dy / len);
-        }
-        let _ = (&mut k, &mut l);
+        let (c, d) = point_slope(pt, &sums, x0, y0, po[i], j);
+        ctr[i] = c;
+        dir[i] = d;
     }
 
     let mut q = vec![DPoint::new(0.0, 0.0); m];
     for i in 0..m {
         let j = (i + 1) % m;
-        let det = xprod_f(dir[i], dir[j]);
         let vx = pt[po[j]].x as f64;
         let vy = pt[po[j]].y as f64;
+        let det = xprod_f(dir[i], dir[j]);
         if det.abs() > 1e-6 {
             let c_diff = DPoint::new(ctr[j].x - ctr[i].x, ctr[j].y - ctr[i].y);
             let t = xprod_f(c_diff, dir[j]) / det;
@@ -546,60 +533,42 @@ fn vectorize_grid_loop(
                 continue;
             }
         }
-        // Fallback: clamp intersection / average to pixel vertex [vx-0.5..vx+0.5].
-        let p = DPoint::new(
-            ((ctr[i].x + ctr[j].x) * 0.5).clamp(vx - 0.5, vx + 0.5),
-            ((ctr[i].y + ctr[j].y) * 0.5).clamp(vy - 0.5, vy + 0.5),
-        );
-        q[j] = p;
+        // Constrained minimum of squared perpendicular distance to lines `i` and `j` on [vx-0.5, vx+0.5]^2.
+        q[j] = optimize_vertex_in_box(vx, vy, ctr[i], dir[i], ctr[j], dir[j]);
     }
 
-    // 5. Smooth corners (`smooth`) using Potrace's alpha formula + `alphamax`.
+    // 5. Smooth corners (`smooth`) using Potrace's L-inf box distance + `alphamax`.
     let mut curve: Vec<CurveTag> = Vec::with_capacity(m);
-    let mut alpha_arr = vec![0.0f64; m];
-    let mut beta_arr = vec![0.0f64; m];
-    let mut c_pts = vec![[DPoint::new(0.0, 0.0); 3]; m];
-
     for i in 0..m {
         let j = (i + 1) % m;
         let k = (i + 2) % m;
         let p4 = interval(0.5, q[k], q[j]);
-        let denom = dpara(q[i], q[j], q[k]);
+        let denom = ddenom(q[i], q[k]);
         let alpha = if denom.abs() > 1e-9 {
-            let dd = ddist(q[i], q[k]);
-            let d = denom.abs() / dd.max(1e-9);
-            let a = (4.0 / 3.0) * (d - 0.5) / d.max(1e-9);
-            a
+            let d = (dpara(q[i], q[j], q[k]) / denom).abs();
+            if d > 0.5 {
+                (4.0 / 3.0) * (d - 0.5) / d
+            } else {
+                0.0
+            }
         } else {
             4.0 / 3.0
         };
-        alpha_arr[j] = alpha;
         if alpha >= alphamax {
             curve.push(CurveTag::Corner(q[j], p4));
-            c_pts[j] = [q[j], q[j], p4];
         } else {
             let a_clamped = alpha.clamp(0.55, 1.0);
             let p2 = interval(0.5 + 0.5 * a_clamped, q[i], q[j]);
             let p3 = interval(0.5 + 0.5 * a_clamped, q[k], q[j]);
             curve.push(CurveTag::Bezier(p2, p3, p4));
-            c_pts[j] = [p2, p3, p4];
         }
-        beta_arr[j] = 0.5;
-    }
-
-    // Reorder curve so index 0 ends at c_pts[0][2], matching vertex j loop.
-    let mut ordered = Vec::with_capacity(m);
-    for i in 0..m {
-        let j = (i + 1) % m;
-        ordered.push(curve[i]);
-        let _ = j;
     }
 
     // 6. Curve optimization (`opticurve`) merging smooth consecutive Beziers.
     let segments = if opticurve && opttolerance > 0.0 {
-        optimize_curves(&ordered, opttolerance)
+        optimize_curves(&curve, opttolerance)
     } else {
-        ordered
+        curve
     };
 
     Some(TracedLoop {
@@ -608,6 +577,76 @@ fn vectorize_grid_loop(
         bbox: raw.bbox,
         segments,
     })
+}
+
+fn ddenom(p0: DPoint, p2: DPoint) -> f64 {
+    let dx = p2.x - p0.x;
+    let dy = p2.y - p0.y;
+    let rx = if dy > 0.0 { -1.0 } else if dy < 0.0 { 1.0 } else { 0.0 };
+    let ry = if dx > 0.0 { 1.0 } else if dx < 0.0 { -1.0 } else { 0.0 };
+    ry * dx - rx * dy
+}
+
+fn optimize_vertex_in_box(
+    vx: f64,
+    vy: f64,
+    c0: DPoint,
+    d0: DPoint,
+    c1: DPoint,
+    d1: DPoint,
+) -> DPoint {
+    // Normals n0, n1 to the two fitted lines; minimize sum of squared perpendicular distances
+    // on the 1x1 pixel cell [vx-0.5, vx+0.5] x [vy-0.5, vy+0.5].
+    let n0 = DPoint::new(-d0.y, d0.x);
+    let n1 = DPoint::new(-d1.y, d1.x);
+    let a = n0.x * n0.x + n1.x * n1.x;
+    let b = n0.x * n0.y + n1.x * n1.y;
+    let c = n0.y * n0.y + n1.y * n1.y;
+    let r0 = n0.x * (vx - c0.x) + n0.y * (vy - c0.y);
+    let r1 = n1.x * (vx - c1.x) + n1.y * (vy - c1.y);
+    let g = n0.x * r0 + n1.x * r1;
+    let h = n0.y * r0 + n1.y * r1;
+    let eval = |dx: f64, dy: f64| -> f64 {
+        let e0 = n0.x * dx + n0.y * dy + r0;
+        let e1 = n1.x * dx + n1.y * dy + r1;
+        e0 * e0 + e1 * e1
+    };
+
+    let mut best_dx = 0.0;
+    let mut best_dy = 0.0;
+    let mut best_err = eval(0.0, 0.0);
+
+    let mut consider = |dx: f64, dy: f64| {
+        let dx = dx.clamp(-0.5, 0.5);
+        let dy = dy.clamp(-0.5, 0.5);
+        let err = eval(dx, dy);
+        if err < best_err {
+            best_err = err;
+            best_dx = dx;
+            best_dy = dy;
+        }
+    };
+
+    // Unconstrained interior minimum (if it exists)
+    let det = a * c - b * b;
+    if det.abs() > 1e-9 {
+        consider((-c * g + b * h) / det, (b * g - a * h) / det);
+    }
+    // Check each of the 4 edges of [-0.5, 0.5]^2
+    if c > 1e-9 {
+        consider(-0.5, -(h - 0.5 * b) / c);
+        consider(0.5, -(h + 0.5 * b) / c);
+    }
+    if a > 1e-9 {
+        consider(-(g - 0.5 * b) / a, -0.5);
+        consider(-(g + 0.5 * b) / a, 0.5);
+    }
+    for cx in [-0.5, 0.5] {
+        for cy in [-0.5, 0.5] {
+            consider(cx, cy);
+        }
+    }
+    DPoint::new(vx + best_dx, vy + best_dy)
 }
 
 fn point_slope(
@@ -619,7 +658,8 @@ fn point_slope(
     j: usize,
 ) -> (DPoint, DPoint) {
     let n = pt.len();
-    let r = (j - i) as f64;
+    // `sums[j_idx + 1] - sums[i]` covers inclusive index range i..=j, so count = j - i + 1.
+    let r = (j - i + 1) as f64;
     let k_inc = if j >= n { 1.0 } else { 0.0 };
     let j_idx = j % n;
     let sx = sums[j_idx + 1].x - sums[i].x + k_inc * sums[n].x;
@@ -669,11 +709,16 @@ fn optimize_curves(segments: &[CurveTag], tolerance: f64) -> Vec<CurveTag> {
                 // Check if two consecutive smooth cubics can merge into one cubic.
                 let t_c1 = interval(2.0, start, c1);
                 let t_c2 = interval(2.0, end, c4);
+                let chord = ddist(start, end).max(1e-6);
+                let handles_ok = ddist(start, t_c1) <= chord * 1.5 && ddist(end, t_c2) <= chord * 1.5;
+                let s0 = dpara(start, c1, end);
+                let s1 = dpara(start, c4, end);
+                let same_side = (s0 >= 0.0 && s1 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0);
                 let merged_mid = bezier(0.5, start, t_c1, t_c2, end);
                 let err = ddist(merged_mid, mid)
                     + ddist(bezier(0.25, start, t_c1, t_c2, end), bezier(0.5, start, c1, c2, mid)) * 0.5
                     + ddist(bezier(0.75, start, t_c1, t_c2, end), bezier(0.5, mid, c3, c4, end)) * 0.5;
-                if err <= tolerance && cprod(start, t_c1, t_c2, end).abs() > 1e-6 {
+                if handles_ok && same_side && err <= tolerance && cprod(start, t_c1, t_c2, end).abs() > 1e-6 {
                     out.push(CurveTag::Bezier(t_c1, t_c2, end));
                     i += 2;
                     continue;

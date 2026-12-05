@@ -174,6 +174,7 @@ enum HitAction {
     ToggleIsolateRegion,
     ZoomToRegion(u64),
     ToggleInvert,
+    ToggleAdvanced,
     StepOption(SliderKey, i32),
     Slider(SliderKey, i32, i32),
     Undo,
@@ -208,8 +209,9 @@ struct AppState {
 
     // Document & render caches
     source: Option<LoadedImage>,
+    result_w: usize,
+    result_h: usize,
     result_bgra: Option<Arc<Vec<u8>>>,
-    binary_bgra: Option<Arc<Vec<u8>>>,
     vector_mask: Option<Arc<Vec<u8>>>,
     geometry: Option<Arc<FittedGeometry>>,
     overlay_cache: Option<(Arc<Vec<u8>>, u32, OverlayBitmap)>,
@@ -217,6 +219,7 @@ struct AppState {
     // Tracing parameters
     options: StampTraceOptions,
     vector_options: StampVectorOptions,
+    show_advanced: bool,
     regions: Vec<StampRegion>,
     next_region_id: u64,
     selected_region: Option<u64>,
@@ -279,13 +282,15 @@ impl AppState {
             client_h: 800,
             panel_width: 272,
             source: None,
+            result_w: 0,
+            result_h: 0,
             result_bgra: None,
-            binary_bgra: None,
             vector_mask: None,
             geometry: None,
             overlay_cache: None,
             options,
             vector_options,
+            show_advanced: false,
             regions: Vec::new(),
             next_region_id: 1,
             selected_region: None,
@@ -568,14 +573,26 @@ impl AppState {
         ) else {
             return;
         };
-        match export_stamp_transparent_png(
-            src.width,
-            src.height,
-            self.binary_bgra.as_deref().map(Vec::as_slice),
-            self.geometry.as_deref(),
-            1.0,
-        )
-        .and_then(|png| {
+        let export_res = if let Some(geo) = &self.geometry {
+            export_stamp_transparent_png(src.width, src.height, None, Some(geo), 1.0)
+        } else {
+            openvector::stamp_trace::prepare_mask_from_luma_with_regions(
+                src.width,
+                src.height,
+                &src.full_luma,
+                self.options,
+                &self.regions,
+            )
+            .and_then(|mask| {
+                let mut bgra = Vec::with_capacity(mask.len() * 4);
+                for b in mask {
+                    let v = if b { 0 } else { 255 };
+                    bgra.extend_from_slice(&[v, v, v, 255]);
+                }
+                export_stamp_transparent_png(src.width, src.height, Some(&bgra), None, 1.0)
+            })
+        };
+        match export_res.and_then(|png| {
             std::fs::write(&out_path, png).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
         }) {
             Ok(()) => {
@@ -654,8 +671,9 @@ impl AppState {
                     self.next_region_id = 1;
                     self.history = vec![self.snapshot()];
                     self.history_index = 0;
+                    self.result_w = 0;
+                    self.result_h = 0;
                     self.result_bgra = None;
-                    self.binary_bgra = None;
                     self.vector_mask = None;
                     self.geometry = None;
                     self.overlay_cache = None;
@@ -669,10 +687,9 @@ impl AppState {
                 }
                 WorkerEvent::Traced {
                     gen_id,
-                    width: _,
-                    height: _,
+                    result_w,
+                    result_h,
                     result_bgra,
-                    binary_bgra,
                     mask,
                     geometry,
                     elapsed_ms,
@@ -681,8 +698,9 @@ impl AppState {
                     if gen_id >= self.latest_gen {
                         self.busy = false;
                     }
+                    self.result_w = result_w;
+                    self.result_h = result_h;
                     self.result_bgra = Some(result_bgra);
-                    self.binary_bgra = Some(binary_bgra);
                     self.vector_mask = Some(mask);
                     if let Some(geo) = geometry {
                         self.geometry = Some(geo);
@@ -704,16 +722,19 @@ impl AppState {
     }
 
     fn ensure_overlay_bitmap(&mut self, screen_dc: HDC) {
-        let (Some(mask), Some(src)) = (&self.vector_mask, &self.source) else {
+        let Some(mask) = &self.vector_mask else {
             self.overlay_cache = None;
             return;
         };
+        if self.result_w == 0 || self.result_h == 0 {
+            return;
+        }
         if let Some((cached_mask, cached_color, _)) = &self.overlay_cache {
             if Arc::ptr_eq(cached_mask, mask) && *cached_color == self.overlay_color {
                 return;
             }
         }
-        if let Some(bmp) = OverlayBitmap::from_mask(screen_dc, src.width, src.height, mask, self.overlay_color) {
+        if let Some(bmp) = OverlayBitmap::from_mask(screen_dc, self.result_w, self.result_h, mask, self.overlay_color) {
             self.overlay_cache = Some((mask.clone(), self.overlay_color, bmp));
         }
     }
@@ -813,6 +834,9 @@ impl AppState {
                 }
                 self.push_history();
                 self.request_trace(true);
+            }
+            HitAction::ToggleAdvanced => {
+                self.show_advanced = !self.show_advanced;
             }
             HitAction::StepOption(key, delta) => {
                 let (min, max) = slider_bounds(key);
@@ -1070,12 +1094,12 @@ impl AppState {
         };
 
         if show_orig {
-            blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.width as i32, src.height as i32, &src.display_bgra);
+            blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.display_w as i32, src.display_h as i32, &src.display_bgra);
         } else if !overlay_mode {
             if let Some(res) = &self.result_bgra {
-                blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.width as i32, src.height as i32, res);
+                blit_bgra_image(mem_dc, vp, px, py, pw, ph, self.result_w as i32, self.result_h as i32, res);
             } else {
-                blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.width as i32, src.height as i32, &src.display_bgra);
+                blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.display_w as i32, src.display_h as i32, &src.display_bgra);
             }
         }
 
@@ -1282,17 +1306,23 @@ impl AppState {
         draw_text(mem_dc, self.fonts.regular, Rect::new(rx + 28, y, pw - 34, 26), "Обратить изображение", TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         y += 32;
 
-        let spk_val = format!("{}", opts.minimum_component_pixels);
-        y = self.draw_slider(next_id, hover, rx, y, pw, "Пятна (мин. пикс.)", &spk_val, SliderKey::MinPixels, 0, 100, 1);
-
         let alp_val = format!("{alphamax:.2}").replace('.', ",");
         y = self.draw_slider(next_id, hover, rx, y, pw, "Сглаживание углов", &alp_val, SliderKey::Alphamax, 0, 134, 5);
 
-        let opt_val = format!("{opttol:.3}").replace('.', ",");
-        y = self.draw_slider(next_id, hover, rx, y, pw, "Оптимизация", &opt_val, SliderKey::Opttolerance, 0, 100, 2);
-
         let thk_val = format!("{:+}", opts.thickness_pixels);
         y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий (пикс.)", &thk_val, SliderKey::Thickness, -16, 16, 1);
+
+        let adv_label = if self.show_advanced { "Дополнительно (скрыть) ▾" } else { "Дополнительно (Пятна / Оптим.) ▸" };
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 24), adv_label, true, self.show_advanced, false, HitAction::ToggleAdvanced);
+        y += 30;
+
+        if self.show_advanced {
+            let spk_val = format!("{}", opts.minimum_component_pixels);
+            y = self.draw_slider(next_id, hover, rx, y, pw, "Пятна (мин. пикс.)", &spk_val, SliderKey::MinPixels, 0, 100, 1);
+
+            let opt_val = format!("{opttol:.3}").replace('.', ",");
+            y = self.draw_slider(next_id, hover, rx, y, pw, "Оптимизация", &opt_val, SliderKey::Opttolerance, 0, 100, 2);
+        }
 
         y += 6;
         draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ПРАВКИ", MUTED, DT_LEFT | DT_SINGLELINE);

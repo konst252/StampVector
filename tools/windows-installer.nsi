@@ -29,8 +29,8 @@ Function .onInit
     MessageBox MB_OK|MB_ICONSTOP "StampVector requires 64-bit Windows."
     Abort
   ${EndIf}
-  ${IfNot} ${AtLeastWin10}
-    MessageBox MB_OK|MB_ICONSTOP "StampVector requires Windows 10 or newer."
+  ${IfNot} ${AtLeastWin7}
+    MessageBox MB_OK|MB_ICONSTOP "StampVector requires Windows 7 or newer."
     Abort
   ${EndIf}
 FunctionEnd
@@ -42,13 +42,13 @@ Section "StampVector"
   File /r "${STAGE}/*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateDirectory "$SMPROGRAMS\StampVector"
-  CreateShortcut "$SMPROGRAMS\StampVector\StampVector.lnk" "$INSTDIR\openvector-gui.exe"
+  CreateShortcut "$SMPROGRAMS\StampVector\StampVector.lnk" "$INSTDIR\StampVector.exe"
   CreateShortcut "$SMPROGRAMS\StampVector\Uninstall.lnk" "$INSTDIR\Uninstall.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "DisplayName" "StampVector"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "DisplayVersion" "${VERSION}"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "Publisher" "StampVector / OpenVector contributors"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "Publisher" "StampVector"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "DisplayIcon" "$INSTDIR\openvector-gui.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "DisplayIcon" "$INSTDIR\StampVector.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "NoRepair" 1
@@ -85,8 +85,8 @@ Section "Uninstall"
   !include "${UNINSTALL_INCLUDE}"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
-  Delete "$SMPROGRAMS\OpenVector\OpenVector.lnk"
-  Delete "$SMPROGRAMS\OpenVector\Uninstall.lnk"
-  RMDir "$SMPROGRAMS\OpenVector"
-  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenVector"
+  Delete "$SMPROGRAMS\StampVector\StampVector.lnk"
+  Delete "$SMPROGRAMS\StampVector\Uninstall.lnk"
+  RMDir "$SMPROGRAMS\StampVector"
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector"
 SectionEnd

@@ -167,38 +167,45 @@ impl Default for StampVectorOptions {
     }
 }
 
-/// Complete monochrome preparation pipeline used immediately before tracing.
-pub fn prepare_stamp_bgra(
+/// Fast 1-byte-per-pixel mask preparation from precomputed white-composited luminance.
+pub fn prepare_mask_from_luma(
     width: usize,
     height: usize,
-    bgra: &[u8],
+    source_lum: &[u8],
     options: StampTraceOptions,
-) -> Result<BinaryImage, String> {
-    if width == 0 || height == 0 || width.checked_mul(height) != Some(bgra.len() / 4) || bgra.len() % 4 != 0 {
-        return Err("Stamp preprocessing requires exactly one BGRA pixel per image position.".into());
+) -> Result<Vec<bool>, String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(source_lum.len()) {
+        return Err("Stamp preprocessing requires one luminance byte per pixel.".into());
     }
     if options.thickness_pixels.unsigned_abs() > 32 {
         return Err("Stamp thickness correction is limited to 32 source pixels.".into());
     }
 
-    let mut lum = luminance_composited_on_white(bgra);
-    if options.contrast != 0 {
-        apply_contrast(&mut lum, options.contrast);
+    let mut owned_lum: Option<Vec<u8>> = None;
+    if options.contrast != 0 || options.denoise > 0 || options.sharpness > 0 {
+        let mut lum = source_lum.to_vec();
+        if options.contrast != 0 {
+            apply_contrast(&mut lum, options.contrast);
+        }
+        if options.denoise > 0 {
+            apply_median_denoise(&mut lum, width, height, options.denoise.min(3));
+        }
+        if options.sharpness > 0 {
+            apply_sharpen(&mut lum, width, height, options.sharpness.clamp(0, 100));
+        }
+        owned_lum = Some(lum);
     }
-    if options.denoise > 0 {
-        apply_median_denoise(&mut lum, width, height, options.denoise.min(3));
-    }
-    if options.sharpness > 0 {
-        apply_sharpen(&mut lum, width, height, options.sharpness.clamp(0, 100));
-    }
+    let lum_ref = owned_lum.as_deref().unwrap_or(source_lum);
 
     let mut black = if options.adaptive_threshold {
-        adaptive_threshold_mask(&lum, width, height, options)
+        adaptive_threshold_mask(lum_ref, width, height, options)
+    } else if options.invert {
+        lum_ref.iter().map(|&v| v > options.threshold).collect()
     } else {
-        lum.iter().map(|&v| v <= options.threshold).collect()
+        lum_ref.iter().map(|&v| v <= options.threshold).collect()
     };
 
-    if options.invert {
+    if options.adaptive_threshold && options.invert {
         for value in &mut black {
             *value = !*value;
         }
@@ -230,20 +237,33 @@ pub fn prepare_stamp_bgra(
         smooth_binary_mask(&mut black, width, height, options.contour_smoothing.min(3));
     }
 
-    Ok(mask_to_binary_image(width, height, &black))
+    Ok(black)
 }
 
-/// Composite base stamp preprocessing with independent local regions.
-/// Each region is processed from the retained original pixels with context padding
-/// so filters and thickness adjustments have no border artifacts.
-pub fn prepare_stamp_with_regions(
+/// Complete monochrome preparation pipeline used immediately before tracing.
+pub fn prepare_stamp_bgra(
     width: usize,
     height: usize,
     bgra: &[u8],
+    options: StampTraceOptions,
+) -> Result<BinaryImage, String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(bgra.len() / 4) || bgra.len() % 4 != 0 {
+        return Err("Stamp preprocessing requires exactly one BGRA pixel per image position.".into());
+    }
+    let lum = luminance_composited_on_white(bgra);
+    let black = prepare_mask_from_luma(width, height, &lum, options)?;
+    Ok(mask_to_binary_image(width, height, &black))
+}
+
+/// Composite base and per-region stamp masks directly on 1-byte luminance.
+pub fn prepare_mask_from_luma_with_regions(
+    width: usize,
+    height: usize,
+    source_lum: &[u8],
     base: StampTraceOptions,
     regions: &[StampRegion],
-) -> Result<BinaryImage, String> {
-    let mut result = prepare_stamp_bgra(width, height, bgra, base)?;
+) -> Result<Vec<bool>, String> {
+    let mut black = prepare_mask_from_luma(width, height, source_lum, base)?;
     for region in regions {
         let rx0 = region.x.min(width);
         let ry0 = region.y.min(height);
@@ -259,24 +279,39 @@ pub fn prepare_stamp_with_regions(
         let py1 = (ry1 + PAD).min(height);
         let pw = px1 - px0;
         let ph = py1 - py0;
-        let mut crop = Vec::with_capacity(pw * ph * 4);
+        let mut crop = Vec::with_capacity(pw * ph);
         for y in py0..py1 {
-            let row_start = (y * width + px0) * 4;
-            let row_end = (y * width + px1) * 4;
-            crop.extend_from_slice(&bgra[row_start..row_end]);
+            crop.extend_from_slice(&source_lum[y * width + px0..y * width + px1]);
         }
-        let processed = prepare_stamp_bgra(pw, ph, &crop, region.options)?;
+        let processed = prepare_mask_from_luma(pw, ph, &crop, region.options)?;
         let inner_x = rx0 - px0;
         let inner_y = ry0 - py0;
         let rw = rx1 - rx0;
         for row in 0..(ry1 - ry0) {
-            let src_start = ((inner_y + row) * pw + inner_x) * 4;
-            let dst_start = ((ry0 + row) * width + rx0) * 4;
-            result.bgra[dst_start..dst_start + rw * 4]
-                .copy_from_slice(&processed.bgra[src_start..src_start + rw * 4]);
+            let src_start = (inner_y + row) * pw + inner_x;
+            let dst_start = (ry0 + row) * width + rx0;
+            black[dst_start..dst_start + rw].copy_from_slice(&processed[src_start..src_start + rw]);
         }
     }
-    Ok(result)
+    Ok(black)
+}
+
+/// Composite base stamp preprocessing with independent local regions.
+/// Each region is processed from the retained original pixels with context padding
+/// so filters and thickness adjustments have no border artifacts.
+pub fn prepare_stamp_with_regions(
+    width: usize,
+    height: usize,
+    bgra: &[u8],
+    base: StampTraceOptions,
+    regions: &[StampRegion],
+) -> Result<BinaryImage, String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(bgra.len() / 4) || bgra.len() % 4 != 0 {
+        return Err("Stamp preprocessing requires exactly one BGRA pixel per image position.".into());
+    }
+    let lum = luminance_composited_on_white(bgra);
+    let black = prepare_mask_from_luma_with_regions(width, height, &lum, base, regions)?;
+    Ok(mask_to_binary_image(width, height, &black))
 }
 
 /// Convert BGRA artwork into a strict black/white image.
@@ -327,6 +362,21 @@ pub fn adjust_thickness(image: &BinaryImage, radius: i32) -> Result<BinaryImage,
     Ok(mask_to_binary_image(width, height, &black))
 }
 
+fn potrace_config_for(vector_options: StampVectorOptions) -> PotraceConfig {
+    let alphamax = if vector_options.detect_corners {
+        vector_options.alphamax.clamp(0.0, 1.334)
+    } else {
+        1.334
+    };
+    let opttolerance = vector_options.opttolerance.clamp(0.0, 1.0);
+    PotraceConfig {
+        turdsize: 0,
+        alphamax,
+        opticurve: opttolerance > 0.0,
+        opttolerance,
+    }
+}
+
 /// Trace a preprocessed binary BGRA image into `FittedGeometry` using the fast
 /// pure-Rust Potrace engine (Inkscape-compatible corner smoothing & optimization).
 pub fn trace_binary_bgra(
@@ -340,40 +390,30 @@ pub fn trace_binary_bgra(
         return Err("Некорректный размер растра для трассировки.".into());
     }
     let black: Vec<bool> = bgra.chunks_exact(4).map(|pixel| pixel[0] < 128).collect();
-    let alphamax = if vector_options.detect_corners {
-        vector_options.alphamax.clamp(0.0, 1.334)
-    } else {
-        1.334
-    };
-    let opttolerance = vector_options.opttolerance.clamp(0.0, 1.0);
-    trace_binary_potrace(
-        width,
-        height,
-        &black,
-        PotraceConfig {
-            turdsize: 0,
-            alphamax,
-            opticurve: opttolerance > 0.0,
-            opttolerance,
-        },
-    )
+    trace_binary_potrace(width, height, &black, potrace_config_for(vector_options))
 }
 
-/// Preprocess and trace a full stamp image including any per-region overrides.
-///
-/// Regions with custom vector fitting settings (`alphamax`, `opttolerance`,
-/// `smoothness`, `curve_complexity`, or `detect_corners`) are traced independently
-/// on padded canvases and merged into one `FittedGeometry` preserving holes.
-pub fn trace_stamp_with_regions(
+/// Fast trace directly from precomputed 1-byte luminance without building a 4x BGRA buffer.
+pub fn trace_luma_with_regions(
     width: usize,
     height: usize,
-    bgra: &[u8],
+    source_lum: &[u8],
     base: StampTraceOptions,
     base_vector: StampVectorOptions,
     regions: &[StampRegion],
-    mut observer: Option<&mut DocumentObserver<'_>>,
-) -> Result<(BinaryImage, FittedGeometry), String> {
-    let composite = prepare_stamp_with_regions(width, height, bgra, base, regions)?;
+) -> Result<(Vec<bool>, FittedGeometry), String> {
+    let composite_mask = prepare_mask_from_luma_with_regions(width, height, source_lum, base, regions)?;
+    let geometry = trace_mask_with_regions(width, height, &composite_mask, base_vector, regions)?;
+    Ok((composite_mask, geometry))
+}
+
+fn trace_mask_with_regions(
+    width: usize,
+    height: usize,
+    composite_mask: &[bool],
+    base_vector: StampVectorOptions,
+    regions: &[StampRegion],
+) -> Result<FittedGeometry, String> {
     let custom_regions: Vec<&StampRegion> = regions
         .iter()
         .filter(|r| {
@@ -390,35 +430,23 @@ pub fn trace_stamp_with_regions(
         .collect();
 
     if custom_regions.is_empty() {
-        let geometry = trace_binary_bgra(width, height, &composite.bgra, base_vector, observer)?;
-        return Ok((composite, geometry));
+        return trace_binary_potrace(width, height, composite_mask, potrace_config_for(base_vector));
     }
 
-    // Blank out regions with independent vector settings from the base pass.
-    let mut base_bgra = composite.bgra.clone();
+    let mut base_mask = composite_mask.to_vec();
     for r in &custom_regions {
         let rx0 = r.x.min(width);
         let ry0 = r.y.min(height);
         let rx1 = r.x.saturating_add(r.width).min(width);
         let ry1 = r.y.saturating_add(r.height).min(height);
         for y in ry0..ry1 {
-            for x in rx0..rx1 {
-                let offset = (y * width + x) * 4;
-                base_bgra[offset..offset + 4].copy_from_slice(&[255, 255, 255, 255]);
-            }
+            base_mask[y * width + rx0..y * width + rx1].fill(false);
         }
     }
 
     let mut parts: Vec<(FittedGeometry, f64, f64)> = Vec::new();
-    let base_has_ink = base_bgra.chunks_exact(4).any(|p| p[0] < 128);
-    if base_has_ink {
-        let base_geo = trace_binary_bgra(
-            width,
-            height,
-            &base_bgra,
-            base_vector,
-            observer.as_mut().map(|o| &mut **o as &mut DocumentObserver),
-        )?;
+    if base_mask.iter().any(|&v| v) {
+        let base_geo = trace_binary_potrace(width, height, &base_mask, potrace_config_for(base_vector))?;
         parts.push((base_geo, 0.0, 0.0));
     }
 
@@ -432,15 +460,13 @@ pub fn trace_stamp_with_regions(
         let rh = ry1 - ry0;
         let cw = rw + PAD * 2;
         let ch = rh + PAD * 2;
-        let mut canvas = vec![255u8; cw * ch * 4];
+        let mut canvas = vec![false; cw * ch];
         let mut has_ink = false;
         for row in 0..rh {
             for col in 0..rw {
-                let src = ((ry0 + row) * width + (rx0 + col)) * 4;
-                if composite.bgra[src] < 128 {
+                if composite_mask[(ry0 + row) * width + (rx0 + col)] {
                     has_ink = true;
-                    let dst = ((row + PAD) * cw + (col + PAD)) * 4;
-                    canvas[dst..dst + 4].copy_from_slice(&[0, 0, 0, 255]);
+                    canvas[(row + PAD) * cw + (col + PAD)] = true;
                 }
             }
         }
@@ -455,22 +481,36 @@ pub fn trace_stamp_with_regions(
             detect_corners: r.detect_corners.unwrap_or(base_vector.detect_corners),
             smoothing_anti_alias: base_vector.smoothing_anti_alias,
         };
-        let geo = trace_binary_bgra(
-            cw,
-            ch,
-            &canvas,
-            region_vec,
-            observer.as_mut().map(|o| &mut **o as &mut DocumentObserver),
-        )?;
+        let geo = trace_binary_potrace(cw, ch, &canvas, potrace_config_for(region_vec))?;
         parts.push((geo, rx0 as f64 - PAD as f64, ry0 as f64 - PAD as f64));
     }
 
     if parts.is_empty() {
-        let empty = trace_binary_bgra(width, height, &composite.bgra, base_vector, observer)?;
-        return Ok((composite, empty));
+        return trace_binary_potrace(width, height, composite_mask, potrace_config_for(base_vector));
     }
-    let merged = merge_fitted_geometries(&parts)?;
-    Ok((composite, merged))
+    merge_fitted_geometries(&parts)
+}
+
+/// Preprocess and trace a full stamp image including any per-region overrides.
+///
+/// Regions with custom vector fitting settings (`alphamax`, `opttolerance`,
+/// `smoothness`, `curve_complexity`, or `detect_corners`) are traced independently
+/// on padded canvases and merged into one `FittedGeometry` preserving holes.
+pub fn trace_stamp_with_regions(
+    width: usize,
+    height: usize,
+    bgra: &[u8],
+    base: StampTraceOptions,
+    base_vector: StampVectorOptions,
+    regions: &[StampRegion],
+    _observer: Option<&mut DocumentObserver<'_>>,
+) -> Result<(BinaryImage, FittedGeometry), String> {
+    if width == 0 || height == 0 || width.checked_mul(height) != Some(bgra.len() / 4) || bgra.len() % 4 != 0 {
+        return Err("Stamp preprocessing requires exactly one BGRA pixel per image position.".into());
+    }
+    let lum = luminance_composited_on_white(bgra);
+    let (composite_mask, merged) = trace_luma_with_regions(width, height, &lum, base, base_vector, regions)?;
+    Ok((mask_to_binary_image(width, height, &composite_mask), merged))
 }
 
 /// Merge multiple independent `FittedGeometry` objects (each shifted by `(dx, dy)`)
@@ -655,7 +695,7 @@ impl VectorWriter for BlackStampRasterCollector {
     }
 }
 
-fn luminance_composited_on_white(bgra: &[u8]) -> Vec<u8> {
+pub fn luminance_composited_on_white(bgra: &[u8]) -> Vec<u8> {
     let mut lum = Vec::with_capacity(bgra.len() / 4);
     for pixel in bgra.chunks_exact(4) {
         let alpha = pixel[3] as u32;

@@ -38,7 +38,8 @@ try {
   // targets get OpenVector.app with the executable under Contents/MacOS.
   const binaryDirectory = darwin ? join(bundle, 'Contents', 'MacOS') : destination;
   mkdirSync(binaryDirectory, { recursive: true });
-  copyFileSync(executable, join(binaryDirectory, basename(executable)));
+  const exeName = values.target.includes('-windows-') ? 'StampVector.exe' : basename(executable);
+  copyFileSync(executable, join(binaryDirectory, exeName));
   copyFileSync(join(root, 'LICENSE'), join(packageRoot, 'LICENSE'));
   copyBundledNotices(licenses);
   const assets = join(workspace, 'crates', 'openvector-gui', 'assets');

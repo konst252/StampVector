@@ -1,8 +1,8 @@
 {
-  "name": "openvector",
-  "version": "0.1.8",
-  "description": "Free, open-source raster-to-vector converter. Traces PNG, JPEG, GIF, BMP and TIFF images into SVG, PDF, EPS, AI, DXF and EMF from the CLI or Node.js.",
-  "keywords": ["image-to-svg", "png-to-svg", "raster-to-vector", "vectorize", "image-tracing", "bitmap-tracing", "svg", "dxf", "cli"],
+  "name": "stampvector",
+  "version": "1.0.0",
+  "description": "StampVector — быстрая и лёгкая программа для векторизации печатей, штампов и логотипов в чистый SVG и PNG.",
+  "keywords": ["stampvector", "potrace", "svg", "stamp", "vectorize", "png-to-svg"],
   "type": "module",
   "license": "AGPL-3.0-only",
   "engines": {
@@ -75,10 +75,10 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Microck/openvector.git"
+    "url": "git+https://github.com/konst252/StampVector.git"
   },
-  "homepage": "https://openvector.app",
+  "homepage": "https://github.com/konst252/StampVector",
   "bugs": {
-    "url": "https://github.com/Microck/openvector/issues"
+    "url": "https://github.com/konst252/StampVector/issues"
   }
 }

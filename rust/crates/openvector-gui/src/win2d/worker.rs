@@ -13,13 +13,17 @@ use openvector::{
     image_input::decode_image,
     pdf_input::{inspect_pdf, is_pdf, rasterize_pdf_page, PdfInfo},
     stamp_trace::{
-        prepare_stamp_with_regions, render_stamp_vector_bgra, trace_stamp_with_regions,
-        StampRegion, StampTraceOptions, StampVectorOptions,
+        luminance_composited_on_white, prepare_mask_from_luma_with_regions,
+        render_stamp_vector_bgra, trace_luma_with_regions, StampRegion, StampTraceOptions,
+        StampVectorOptions,
     },
 };
 use super::ffi::{PostMessageW, HWND, WM_APP};
 
 pub const WM_APP_WORKER: u32 = WM_APP + 1;
+
+const MAX_DRAG_PROXY_DIM: usize = 1280;
+const MAX_DISPLAY_DIM: usize = 2048;
 
 #[derive(Clone)]
 pub struct LoadedImage {
@@ -27,8 +31,13 @@ pub struct LoadedImage {
     pub display_name: String,
     pub width: usize,
     pub height: usize,
-    pub original_bgra: Arc<Vec<u8>>,
+    pub display_w: usize,
+    pub display_h: usize,
     pub display_bgra: Arc<Vec<u8>>,
+    pub full_luma: Arc<Vec<u8>>,
+    pub proxy_w: usize,
+    pub proxy_h: usize,
+    pub proxy_luma: Arc<Vec<u8>>,
 }
 
 pub enum WorkerCommand {
@@ -80,10 +89,9 @@ pub enum WorkerEvent {
     },
     Traced {
         gen_id: u64,
-        width: usize,
-        height: usize,
+        result_w: usize,
+        result_h: usize,
         result_bgra: Arc<Vec<u8>>,
-        binary_bgra: Arc<Vec<u8>>,
         mask: Arc<Vec<u8>>,
         geometry: Option<Arc<FittedGeometry>>,
         elapsed_ms: u64,
@@ -188,8 +196,7 @@ fn push_event(hwnd: HWND, shared: &(Mutex<QueueState>, Condvar), event: WorkerEv
     }
 }
 
-/// Composite straight-alpha BGRA pixels onto white `#ffffff` for crisp fast GDI StretchDIBits display.
-pub fn flatten_on_white(bgra: &[u8]) -> Vec<u8> {
+fn flatten_on_white(bgra: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bgra.len());
     for p in bgra.chunks_exact(4) {
         let a = p[3] as u32;
@@ -208,6 +215,121 @@ pub fn flatten_on_white(bgra: &[u8]) -> Vec<u8> {
     out
 }
 
+fn downsample_bgra(src: &[u8], sw: usize, sh: usize, max_dim: usize) -> (usize, usize, Vec<u8>) {
+    let long = sw.max(sh);
+    if long <= max_dim {
+        return (sw, sh, src.to_vec());
+    }
+    let scale = max_dim as f64 / long as f64;
+    let dw = ((sw as f64 * scale).round() as usize).max(1);
+    let dh = ((sh as f64 * scale).round() as usize).max(1);
+    let mut out = vec![255u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy0 = y * sh / dh;
+        let sy1 = ((y + 1) * sh / dh).max(sy0 + 1).min(sh);
+        for x in 0..dw {
+            let sx0 = x * sw / dw;
+            let sx1 = ((x + 1) * sw / dw).max(sx0 + 1).min(sw);
+            let mut sb = 0u32;
+            let mut sg = 0u32;
+            let mut sr = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let i = (sy * sw + sx) * 4;
+                    sb += src[i] as u32;
+                    sg += src[i + 1] as u32;
+                    sr += src[i + 2] as u32;
+                    cnt += 1;
+                }
+            }
+            let di = (y * dw + x) * 4;
+            out[di] = (sb / cnt) as u8;
+            out[di + 1] = (sg / cnt) as u8;
+            out[di + 2] = (sr / cnt) as u8;
+            out[di + 3] = 255;
+        }
+    }
+    (dw, dh, out)
+}
+
+fn downsample_luma(src: &[u8], sw: usize, sh: usize, max_dim: usize) -> (usize, usize, Vec<u8>) {
+    let long = sw.max(sh);
+    if long <= max_dim {
+        return (sw, sh, src.to_vec());
+    }
+    let scale = max_dim as f64 / long as f64;
+    let dw = ((sw as f64 * scale).round() as usize).max(1);
+    let dh = ((sh as f64 * scale).round() as usize).max(1);
+    let mut out = vec![255u8; dw * dh];
+    for y in 0..dh {
+        let sy0 = y * sh / dh;
+        let sy1 = ((y + 1) * sh / dh).max(sy0 + 1).min(sh);
+        for x in 0..dw {
+            let sx0 = x * sw / dw;
+            let sx1 = ((x + 1) * sw / dw).max(sx0 + 1).min(sw);
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    sum += src[sy * sw + sx] as u32;
+                    cnt += 1;
+                }
+            }
+            out[y * dw + x] = (sum / cnt) as u8;
+        }
+    }
+    (dw, dh, out)
+}
+
+fn build_loaded_image(path: PathBuf, display_name: String, width: usize, height: usize, raw_bgra: &[u8]) -> LoadedImage {
+    let white_bgra = flatten_on_white(raw_bgra);
+    let full_luma = Arc::new(luminance_composited_on_white(raw_bgra));
+    let (display_w, display_h, display_vec) = downsample_bgra(&white_bgra, width, height, MAX_DISPLAY_DIM);
+    let (proxy_w, proxy_h, proxy_luma) = if width.max(height) <= MAX_DRAG_PROXY_DIM {
+        (width, height, full_luma.clone())
+    } else {
+        let (pw, ph, pl) = downsample_luma(&full_luma, width, height, MAX_DRAG_PROXY_DIM);
+        (pw, ph, Arc::new(pl))
+    };
+    LoadedImage {
+        path,
+        display_name,
+        width,
+        height,
+        display_w,
+        display_h,
+        display_bgra: Arc::new(display_vec),
+        full_luma,
+        proxy_w,
+        proxy_h,
+        proxy_luma,
+    }
+}
+
+fn scale_regions_for_proxy(regions: &[StampRegion], full_w: usize, full_h: usize, proxy_w: usize, proxy_h: usize) -> Vec<StampRegion> {
+    if full_w == proxy_w && full_h == proxy_h {
+        return regions.to_vec();
+    }
+    let sx = proxy_w as f64 / full_w.max(1) as f64;
+    let sy = proxy_h as f64 / full_h.max(1) as f64;
+    regions
+        .iter()
+        .map(|r| {
+            let mut scaled = r.clone();
+            scaled.x = ((r.x as f64 * sx).floor() as usize).min(proxy_w.saturating_sub(1));
+            scaled.y = ((r.y as f64 * sy).floor() as usize).min(proxy_h.saturating_sub(1));
+            scaled.width = ((r.width as f64 * sx).ceil() as usize).max(1);
+            scaled.height = ((r.height as f64 * sy).ceil() as usize).max(1);
+            if r.options.thickness_pixels != 0 {
+                let thk = (r.options.thickness_pixels as f64 * sx).round() as i32;
+                scaled.options.thickness_pixels = thk.clamp(-32, 32);
+            }
+            scaled
+        })
+        .collect()
+}
+
 fn run_trace(
     source: &LoadedImage,
     gen_id: u64,
@@ -219,27 +341,40 @@ fn run_trace(
 ) -> Result<Option<WorkerEvent>, String> {
     let t0 = Instant::now();
     if !trace_vectors {
-        let binary = prepare_stamp_with_regions(
-            source.width,
-            source.height,
-            &source.original_bgra,
-            options,
-            regions,
+        let mut proxy_opts = options;
+        let sx = source.proxy_w as f64 / source.width.max(1) as f64;
+        if options.thickness_pixels != 0 && source.proxy_w != source.width {
+            let t = (options.thickness_pixels as f64 * sx).round() as i32;
+            proxy_opts.thickness_pixels = if t == 0 { options.thickness_pixels.signum() } else { t.clamp(-32, 32) };
+        }
+        let proxy_regions = scale_regions_for_proxy(regions, source.width, source.height, source.proxy_w, source.proxy_h);
+        let black = prepare_mask_from_luma_with_regions(
+            source.proxy_w,
+            source.proxy_h,
+            &source.proxy_luma,
+            proxy_opts,
+            &proxy_regions,
         )?;
         if latest_gen.load(Ordering::Acquire) != gen_id {
             return Ok(None);
         }
-        let mut mask = Vec::with_capacity(source.width * source.height);
-        for p in binary.bgra.chunks_exact(4) {
-            mask.push(if p[0] < 128 { 255 } else { 0 });
+        let n = source.proxy_w * source.proxy_h;
+        let mut result_bgra = Vec::with_capacity(n * 4);
+        let mut mask = Vec::with_capacity(n);
+        for &is_ink in &black {
+            if is_ink {
+                result_bgra.extend_from_slice(&[0, 0, 0, 255]);
+                mask.push(255);
+            } else {
+                result_bgra.extend_from_slice(&[255, 255, 255, 255]);
+                mask.push(0);
+            }
         }
-        let bin_arc = Arc::new(binary.bgra);
         return Ok(Some(WorkerEvent::Traced {
             gen_id,
-            width: binary.width,
-            height: binary.height,
-            result_bgra: bin_arc.clone(),
-            binary_bgra: bin_arc,
+            result_w: source.proxy_w,
+            result_h: source.proxy_h,
+            result_bgra: Arc::new(result_bgra),
             mask: Arc::new(mask),
             geometry: None,
             elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -247,21 +382,26 @@ fn run_trace(
         }));
     }
 
-    let (binary, geometry) = trace_stamp_with_regions(
+    let (_, geometry) = trace_luma_with_regions(
         source.width,
         source.height,
-        &source.original_bgra,
+        &source.full_luma,
         options,
         vector_options,
         regions,
-        None,
     )?;
     if latest_gen.load(Ordering::Acquire) != gen_id {
         return Ok(None);
     }
 
+    let long = source.width.max(source.height);
+    let preview_scale = if long > MAX_DISPLAY_DIM {
+        MAX_DISPLAY_DIM as f64 / long as f64
+    } else {
+        1.0
+    };
     let (pw, ph, trans_bgra) =
-        render_stamp_vector_bgra(binary.width, binary.height, &geometry, 1.0, true)?;
+        render_stamp_vector_bgra(source.width, source.height, &geometry, preview_scale, true)?;
     if latest_gen.load(Ordering::Acquire) != gen_id {
         return Ok(None);
     }
@@ -281,10 +421,9 @@ fn run_trace(
         .count();
     Ok(Some(WorkerEvent::Traced {
         gen_id,
-        width: pw,
-        height: ph,
+        result_w: pw,
+        result_h: ph,
         result_bgra: Arc::new(opaque_bgra),
-        binary_bgra: Arc::new(binary.bgra),
         mask: Arc::new(mask),
         geometry: Some(Arc::new(geometry)),
         elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -357,15 +496,7 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "document.pdf".into());
                     let title = format!("{base} (стр. {page_1based})");
-                    let display_bgra = Arc::new(flatten_on_white(&decoded.bgra));
-                    let loaded = LoadedImage {
-                        path,
-                        display_name: title,
-                        width: decoded.width,
-                        height: decoded.height,
-                        original_bgra: Arc::new(decoded.bgra),
-                        display_bgra,
-                    };
+                    let loaded = build_loaded_image(path, title, decoded.width, decoded.height, &decoded.bgra);
                     emit_loaded_and_trace(
                         hwnd,
                         &shared,
@@ -393,15 +524,7 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                 );
             }
             WorkerCommand::LoadRawBgra { title, width, height, bgra, options, vector_options } => {
-                let display = Arc::new(flatten_on_white(&bgra));
-                let loaded = LoadedImage {
-                    path: PathBuf::from(&title),
-                    display_name: title,
-                    width,
-                    height,
-                    original_bgra: Arc::new(bgra),
-                    display_bgra: display,
-                };
+                let loaded = build_loaded_image(PathBuf::from(&title), title, width, height, &bgra);
                 emit_loaded_and_trace(
                     hwnd,
                     &shared,
@@ -457,15 +580,7 @@ fn handle_decoded_bytes(
 ) {
     match decode_image(bytes) {
         Ok(decoded) => {
-            let display_bgra = Arc::new(flatten_on_white(&decoded.bgra));
-            let loaded = LoadedImage {
-                path,
-                display_name,
-                width: decoded.width,
-                height: decoded.height,
-                original_bgra: Arc::new(decoded.bgra),
-                display_bgra,
-            };
+            let loaded = build_loaded_image(path, display_name, decoded.width, decoded.height, &decoded.bgra);
             emit_loaded_and_trace(
                 hwnd,
                 shared,

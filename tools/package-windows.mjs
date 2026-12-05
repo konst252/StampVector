@@ -10,7 +10,7 @@ try {
   if (process.argv.length !== 4) throw new Error('Usage: node tools/package-windows.mjs <staged Windows directory> <new output directory>');
   const stage = resolve(process.argv[2]), output = resolve(process.argv[3]);
   const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-  for (const file of ['openvector-gui.exe', 'LICENSE']) {
+  for (const file of ['StampVector.exe', 'LICENSE']) {
     if (!statSync(join(stage, file)).isFile()) throw new Error(`Missing package file: ${file}`);
   }
   if (!statSync(join(stage, 'licenses')).isDirectory()) throw new Error('Missing package licenses directory.');
@@ -20,7 +20,7 @@ try {
   const escape = value => value.replaceAll('$', () => '$$').replaceAll('"', '$\\"');
   const files = entries.filter(entry => entry.isFile()).map(packagePath);
   // A busy application must not leave an installation with its notices removed.
-  files.sort((a, b) => Number(b === 'openvector-gui.exe') - Number(a === 'openvector-gui.exe'));
+  files.sort((a, b) => Number(b === 'StampVector.exe') - Number(a === 'StampVector.exe'));
   const uninstall = [
     ...files.map(file => `Push "$INSTDIR\\${escape(file.replaceAll('/', '\\'))}"\nCall un.DeletePackageFile`),
     ...entries.filter(entry => entry.isDirectory()).map(packagePath).sort((a, b) => b.length - a.length)
