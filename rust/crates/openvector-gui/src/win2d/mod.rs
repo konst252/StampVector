@@ -1409,10 +1409,13 @@ impl AppState {
         draw_text(mem_dc, self.fonts.bold, Rect::new(cx + 16, cy + 14, card_w - 32, 22), &format!("Импорт PDF · {name}"), TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
         let page_str = format!("Страница {} из {}", pdf.page_1based, pdf.info.page_count);
-        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 50, 180, 26), &page_str, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         let page = pdf.page_1based;
         let total = pdf.info.page_count;
         let dpi = pdf.dpi;
+        let (w_pt, h_pt) = pdf.info.page_sizes_pt.get(page.saturating_sub(1)).copied().unwrap_or((595.0, 842.0));
+        let (px_w, px_h) = openvector::pdf_input::pdf_render_dimensions(w_pt, h_pt, dpi);
+
+        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 50, 180, 26), &page_str, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         self.draw_btn(next_id, hover, Rect::new(cx + card_w - 86, cy + 50, 32, 26), "-", page > 1, false, false, HitAction::PdfPageDelta(-1));
         self.draw_btn(next_id, hover, Rect::new(cx + card_w - 48, cy + 50, 32, 26), "+", page < total, false, false, HitAction::PdfPageDelta(1));
 
@@ -1422,8 +1425,6 @@ impl AppState {
         self.draw_btn(next_id, hover, Rect::new(cx + 272, cy + 90, 64, 26), "600", true, dpi == 600, false, HitAction::PdfDpi(600));
         self.draw_btn(next_id, hover, Rect::new(cx + 342, cy + 90, 78, 26), "1200", true, dpi == 1200, false, HitAction::PdfDpi(1200));
 
-        let (w_pt, h_pt) = pdf.info.page_sizes_pt.get(page.saturating_sub(1)).copied().unwrap_or((595.0, 842.0));
-        let (px_w, px_h) = openvector::pdf_input::pdf_render_dimensions(w_pt, h_pt, dpi);
         draw_text(mem_dc, self.fonts.small, Rect::new(cx + 16, cy + 126, card_w - 32, 18), &format!("Итоговый растр: {px_w} × {px_h} пикс."), MUTED, DT_LEFT | DT_SINGLELINE);
         draw_text(
             mem_dc,
