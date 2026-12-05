@@ -1,9 +1,44 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
 use gpui::{prelude::*, App, Bounds, Focusable, WindowBounds, WindowOptions, px, size};
+#[cfg(not(target_os = "windows"))]
 use openvector_gui::OpenVectorApp;
 
+#[cfg(target_os = "windows")]
+fn main() {
+    let mut arguments = std::env::args_os().skip(1);
+    let first = arguments.next();
+    let smoke = first.as_deref() == Some(std::ffi::OsStr::new("--smoke"));
+    let input = if smoke { arguments.next() } else { first };
+    if smoke && input.is_none() {
+        eprintln!("Usage: openvector-gui --smoke IMAGE [OUTPUT.svg]");
+        std::process::exit(2);
+    }
+    let output = if smoke {
+        Some(arguments.next().map(PathBuf::from).unwrap_or_else(|| {
+            std::env::temp_dir().join(format!("stampvector-smoke-{}.svg", std::process::id()))
+        }))
+    } else {
+        None
+    };
+    if arguments.next().is_some() {
+        eprintln!("Usage: StampVector [IMAGE] | --smoke IMAGE [OUTPUT.svg]");
+        std::process::exit(2);
+    }
+    if let Some(output_path) = output {
+        let input_path = PathBuf::from(input.expect("input path"));
+        if let Err(error) = openvector_gui::win2d::run_smoke(&input_path, &output_path) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    std::process::exit(openvector_gui::win2d::run(input.map(PathBuf::from)));
+}
+
+#[cfg(not(target_os = "windows"))]
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
     let first = arguments.next();

@@ -470,10 +470,16 @@ impl OpenVectorApp {
                             }
                         }
                         Err(error) => {
-                            self.destination = None; self.clear_pending();
+                            let cancelled_for_newer = error == "Cancelled" && self.stamp_workspace && !self.pending.is_empty();
+                            self.destination = None;
+                            if !cancelled_for_newer {
+                                self.clear_pending();
+                            }
                             self.sync_automatic(false, cx);
                             self.automatic.cancel(); self.automatic_task = None;
-                            self.fail(error, cx);
+                            if !cancelled_for_newer {
+                                self.fail(error, cx);
+                            }
                             if self.smoke.is_some() { eprintln!("{}", self.status); std::process::exit(1); }
                         }
                     }

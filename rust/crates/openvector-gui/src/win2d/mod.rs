@@ -1,0 +1,2068 @@
+mod ffi;
+mod paint;
+mod worker;
+
+use std::{
+    ffi::c_void,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use openvector::{
+    contour_fitting::FittedGeometry,
+    pdf_input::PdfInfo,
+    stamp_trace::{
+        export_stamp_transparent_png, StampRegion, StampTraceOptions, StampVectorOptions,
+    },
+    svg::export_stamp_svg,
+    vector_output::VectorOutputInput,
+};
+use ffi::*;
+use paint::*;
+use worker::{LoadedImage, StampWorker, WorkerCommand, WorkerEvent, WM_APP_WORKER};
+
+#[derive(Clone, Copy, Debug)]
+struct CanvasView {
+    zoom: f64,
+    origin_x: f64,
+    origin_y: f64,
+    img_w: f64,
+    img_h: f64,
+    area_w: f64,
+    area_h: f64,
+}
+
+impl Default for CanvasView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            img_w: 0.0,
+            img_h: 0.0,
+            area_w: 0.0,
+            area_h: 0.0,
+        }
+    }
+}
+
+impl CanvasView {
+    fn fit_scale(&self) -> f64 {
+        if self.img_w <= 0.0 || self.img_h <= 0.0 || self.area_w <= 0.0 || self.area_h <= 0.0 {
+            return 1.0;
+        }
+        ((self.area_w - 24.0).max(32.0) / self.img_w)
+            .min((self.area_h - 24.0).max(32.0) / self.img_h)
+            .clamp(0.05, 32.0)
+    }
+
+    fn fit(&mut self) {
+        let z = self.fit_scale();
+        self.zoom = z;
+        self.origin_x = (self.area_w - self.img_w * z) * 0.5;
+        self.origin_y = (self.area_h - self.img_h * z) * 0.5;
+    }
+
+    fn zoom_at(&mut self, local_x: f64, local_y: f64, factor: f64) {
+        let old_z = self.zoom.max(1e-6);
+        let new_z = (old_z * factor).clamp(0.05, 32.0);
+        let img_x = (local_x - self.origin_x) / old_z;
+        let img_y = (local_y - self.origin_y) / old_z;
+        self.zoom = new_z;
+        self.origin_x = local_x - img_x * new_z;
+        self.origin_y = local_y - img_y * new_z;
+    }
+
+    fn resized(&mut self, area_w: f64, area_h: f64) {
+        let old_w = self.area_w;
+        let old_h = self.area_h;
+        self.area_w = area_w;
+        self.area_h = area_h;
+        if old_w > 0.0 && old_h > 0.0 {
+            self.origin_x += (area_w - old_w) * 0.5;
+            self.origin_y += (area_h - old_h) * 0.5;
+        }
+    }
+}
+
+const BG_DARK: u32 = 0x14161b;
+const SURFACE: u32 = 0x1b1e26;
+const RAISED: u32 = 0x232732;
+const BORDER: u32 = 0x2b303c;
+const CONTROL: u32 = 0x20242e;
+const CONTROL_HOVER: u32 = 0x2c3240;
+const CONTROL_BORDER: u32 = 0x343b49;
+const SELECTED_BG: u32 = 0x243456;
+const ACCENT: u32 = 0x3b6cf6;
+const ACCENT_HOVER: u32 = 0x4c7cf8;
+const TEXT: u32 = 0xf3f5f8;
+const MUTED: u32 = 0x8e98ab;
+const PAPER: u32 = 0xffffff;
+const PAPER_BORDER: u32 = 0xcbd5e1;
+const DANGER: u32 = 0xef4444;
+
+const HEADER_H: i32 = 46;
+const FOOTER_H: i32 = 26;
+const LEFT_W: i32 = 216;
+const SPLITTER_W: i32 = 5;
+
+const TIMER_TRACE_RELEASE: usize = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CompareMode {
+    SideBySide,
+    Toggle,
+    Overlay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Pan,
+    SelectRegion,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SliderKey {
+    Threshold,
+    MinPixels,
+    Alphamax,
+    Opttolerance,
+    Thickness,
+    OverlayOpacity,
+}
+
+impl SliderKey {
+    fn is_raster_only(self) -> bool {
+        matches!(self, Self::Threshold | Self::MinPixels | Self::Thickness)
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Snapshot {
+    options: StampTraceOptions,
+    vector_options: StampVectorOptions,
+    regions: Vec<StampRegion>,
+    selected_region: Option<u64>,
+}
+
+struct PdfModal {
+    path: PathBuf,
+    bytes: Arc<Vec<u8>>,
+    info: PdfInfo,
+    page_1based: usize,
+    dpi: u32,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum HitAction {
+    Open,
+    Paste,
+    SaveSvg,
+    SavePng,
+    About,
+    Compare(CompareMode),
+    ToggleOverlayEnabled,
+    ToggleOverlayOnlyOriginal,
+    ToggleOverlayOnlyVector,
+    OverlayColor(u32),
+    Tool(Tool),
+    ZoomFit,
+    Zoom100,
+    ZoomStep(i32),
+    ToggleShowPaths,
+    SelectRegion(Option<u64>),
+    DeleteRegion(u64),
+    ToggleIsolateRegion,
+    ZoomToRegion(u64),
+    ToggleInvert,
+    StepOption(SliderKey, i32),
+    Slider(SliderKey, i32, i32),
+    Undo,
+    Redo,
+    ResetSettings,
+    RestoreOriginal,
+    Splitter,
+    CanvasPane(usize),
+    PdfPageDelta(i32),
+    PdfDpi(u32),
+    PdfConfirm,
+    PdfCancel,
+}
+
+struct HitItem {
+    id: u32,
+    rect: Rect,
+    action: HitAction,
+    enabled: bool,
+    cursor: usize,
+}
+
+struct AppState {
+    hwnd: HWND,
+    worker: StampWorker,
+    fonts: FontSet,
+    backbuffer: BackBuffer,
+
+    client_w: i32,
+    client_h: i32,
+    panel_width: i32,
+
+    // Document & render caches
+    source: Option<LoadedImage>,
+    result_bgra: Option<Arc<Vec<u8>>>,
+    binary_bgra: Option<Arc<Vec<u8>>>,
+    vector_mask: Option<Arc<Vec<u8>>>,
+    geometry: Option<Arc<FittedGeometry>>,
+    overlay_cache: Option<(Arc<Vec<u8>>, u32, OverlayBitmap)>,
+
+    // Tracing parameters
+    options: StampTraceOptions,
+    vector_options: StampVectorOptions,
+    regions: Vec<StampRegion>,
+    next_region_id: u64,
+    selected_region: Option<u64>,
+    isolate_region_preview: bool,
+    history: Vec<Snapshot>,
+    history_index: usize,
+
+    // View & comparison state
+    view: CanvasView,
+    pane_bounds: [Rect; 2],
+    pane_count: usize,
+    compare_mode: CompareMode,
+    toggle_show_original: bool,
+    overlay_enabled: bool,
+    overlay_only_original: bool,
+    overlay_only_vector: bool,
+    overlay_color: u32,
+    overlay_opacity: f32,
+    show_paths: bool,
+    tool: Tool,
+
+    // Interaction state
+    hits: Vec<HitItem>,
+    hover_id: Option<u32>,
+    active_slider: Option<(SliderKey, i32, i32, Rect)>,
+    splitter_drag: Option<(i32, i32)>,
+    pan_drag: Option<(i32, i32, f64, f64)>,
+    region_drag: Option<(usize, i32, i32, i32, i32)>,
+    mouse_tracking: bool,
+
+    // Status & modal
+    pdf_modal: Option<PdfModal>,
+    status: String,
+    status_error: bool,
+    busy: bool,
+    latest_gen: u64,
+    pending_final_trace: bool,
+}
+
+impl AppState {
+    fn new(hwnd: HWND) -> Self {
+        let options = StampTraceOptions {
+            threshold: 115,
+            minimum_component_pixels: 2,
+            ..StampTraceOptions::default()
+        };
+        let vector_options = StampVectorOptions::default();
+        let initial = Snapshot {
+            options,
+            vector_options,
+            regions: Vec::new(),
+            selected_region: None,
+        };
+        Self {
+            hwnd,
+            worker: StampWorker::start(hwnd),
+            fonts: FontSet::new(),
+            backbuffer: BackBuffer::new(),
+            client_w: 1280,
+            client_h: 800,
+            panel_width: 272,
+            source: None,
+            result_bgra: None,
+            binary_bgra: None,
+            vector_mask: None,
+            geometry: None,
+            overlay_cache: None,
+            options,
+            vector_options,
+            regions: Vec::new(),
+            next_region_id: 1,
+            selected_region: None,
+            isolate_region_preview: false,
+            history: vec![initial],
+            history_index: 0,
+            view: CanvasView::default(),
+            pane_bounds: [Rect::default(); 2],
+            pane_count: 2,
+            compare_mode: CompareMode::SideBySide,
+            toggle_show_original: false,
+            overlay_enabled: true,
+            overlay_only_original: false,
+            overlay_only_vector: false,
+            overlay_color: 0xef4444,
+            overlay_opacity: 0.60,
+            show_paths: false,
+            tool: Tool::Pan,
+            hits: Vec::new(),
+            hover_id: None,
+            active_slider: None,
+            splitter_drag: None,
+            pan_drag: None,
+            region_drag: None,
+            mouse_tracking: false,
+            pdf_modal: None,
+            status: "Готово".into(),
+            status_error: false,
+            busy: false,
+            latest_gen: 0,
+            pending_final_trace: false,
+        }
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            options: self.options,
+            vector_options: self.vector_options,
+            regions: self.regions.clone(),
+            selected_region: self.selected_region,
+        }
+    }
+
+    fn push_history(&mut self) {
+        let snap = self.snapshot();
+        if self.history.get(self.history_index) == Some(&snap) {
+            return;
+        }
+        self.history.truncate(self.history_index + 1);
+        self.history.push(snap);
+        if self.history.len() > 64 {
+            self.history.remove(0);
+        }
+        self.history_index = self.history.len() - 1;
+    }
+
+    fn apply_snapshot(&mut self, snap: Snapshot) {
+        self.options = snap.options;
+        self.vector_options = snap.vector_options;
+        self.regions = snap.regions;
+        self.selected_region = snap.selected_region;
+        if self.selected_region.is_none() {
+            self.isolate_region_preview = false;
+        }
+        self.request_trace(true);
+    }
+
+    fn active_options(&self) -> (StampTraceOptions, f64, f64) {
+        if let Some(id) = self.selected_region {
+            if let Some(r) = self.regions.iter().find(|r| r.id == id) {
+                return (
+                    r.options,
+                    r.alphamax.unwrap_or(self.vector_options.alphamax),
+                    r.opttolerance.unwrap_or(self.vector_options.opttolerance),
+                );
+            }
+        }
+        (self.options, self.vector_options.alphamax, self.vector_options.opttolerance)
+    }
+
+    fn slider_value(&self, key: SliderKey) -> i32 {
+        let (opts, alphamax, opttol) = self.active_options();
+        match key {
+            SliderKey::Threshold => opts.threshold as i32,
+            SliderKey::MinPixels => opts.minimum_component_pixels as i32,
+            SliderKey::Alphamax => (alphamax * 100.0).round() as i32,
+            SliderKey::Opttolerance => (opttol * 100.0).round() as i32,
+            SliderKey::Thickness => opts.thickness_pixels,
+            SliderKey::OverlayOpacity => (self.overlay_opacity * 100.0).round() as i32,
+        }
+    }
+
+    fn set_slider_value(&mut self, key: SliderKey, val: i32) {
+        if key == SliderKey::OverlayOpacity {
+            self.overlay_opacity = (val.clamp(0, 100) as f32) / 100.0;
+            return;
+        }
+        if let Some(id) = self.selected_region {
+            if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
+                match key {
+                    SliderKey::Threshold => r.options.threshold = val.clamp(0, 255) as u8,
+                    SliderKey::MinPixels => r.options.minimum_component_pixels = val.clamp(0, 100) as usize,
+                    SliderKey::Alphamax => r.alphamax = Some((val.clamp(0, 134) as f64) / 100.0),
+                    SliderKey::Opttolerance => r.opttolerance = Some((val.clamp(0, 100) as f64) / 100.0),
+                    SliderKey::Thickness => r.options.thickness_pixels = val.clamp(-16, 16),
+                    SliderKey::OverlayOpacity => {}
+                }
+                return;
+            }
+        }
+        match key {
+            SliderKey::Threshold => self.options.threshold = val.clamp(0, 255) as u8,
+            SliderKey::MinPixels => self.options.minimum_component_pixels = val.clamp(0, 100) as usize,
+            SliderKey::Alphamax => self.vector_options.alphamax = (val.clamp(0, 134) as f64) / 100.0,
+            SliderKey::Opttolerance => self.vector_options.opttolerance = (val.clamp(0, 100) as f64) / 100.0,
+            SliderKey::Thickness => self.options.thickness_pixels = val.clamp(-16, 16),
+            SliderKey::OverlayOpacity => {}
+        }
+    }
+
+    fn request_trace(&mut self, trace_vectors: bool) {
+        if self.source.is_none() {
+            return;
+        }
+        self.busy = true;
+        self.status_error = false;
+        self.status = if trace_vectors { "Трассировка…".into() } else { "Предпросмотр…".into() };
+        self.latest_gen = self.worker.submit_trace(
+            self.options,
+            self.vector_options,
+            self.regions.clone(),
+            trace_vectors,
+        );
+        self.invalidate();
+    }
+
+    fn invalidate(&self) {
+        unsafe {
+            InvalidateRect(self.hwnd, std::ptr::null(), 0);
+        }
+    }
+
+    fn compute_layout(&mut self) {
+        let cw = self.client_w.max(400);
+        let ch = self.client_h.max(300);
+        let max_right = (cw - LEFT_W - SPLITTER_W - 260).max(236);
+        self.panel_width = self.panel_width.clamp(236, max_right.min(400));
+
+        let center_x = LEFT_W;
+        let center_y = HEADER_H;
+        let center_w = (cw - LEFT_W - SPLITTER_W - self.panel_width).max(160);
+        let center_h = (ch - HEADER_H - FOOTER_H).max(160);
+
+        match self.compare_mode {
+            CompareMode::SideBySide => {
+                let half = (center_w - 4) / 2;
+                self.pane_bounds[0] = Rect::new(center_x, center_y, half.max(80), center_h);
+                self.pane_bounds[1] = Rect::new(center_x + half + 4, center_y, (center_w - half - 4).max(80), center_h);
+                self.pane_count = 2;
+            }
+            CompareMode::Toggle | CompareMode::Overlay => {
+                self.pane_bounds[0] = Rect::new(center_x, center_y, center_w, center_h);
+                self.pane_bounds[1] = Rect::default();
+                self.pane_count = 1;
+            }
+        }
+        let pane = self.pane_bounds[0];
+        let first_area = self.view.area_w <= 0.0;
+        self.view.resized(pane.w as f64, pane.h as f64);
+        if first_area && self.source.is_some() {
+            self.fit();
+        }
+    }
+
+    fn fit(&mut self) {
+        self.view.fit();
+    }
+
+    fn fit_relative_zoom(&self) -> f64 {
+        let fit = self.view.fit_scale();
+        if fit.is_finite() && fit > 0.0 {
+            self.view.zoom / fit
+        } else {
+            self.view.zoom
+        }
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        self.busy = true;
+        self.status_error = false;
+        self.status = "Загрузка файла…".into();
+        self.worker.submit_load(WorkerCommand::LoadFile {
+            path,
+            options: self.options,
+            vector_options: self.vector_options,
+        });
+        self.invalidate();
+    }
+
+    fn open_dialog(&mut self) {
+        let mut buf = vec![0u16; 1024];
+        let filter = wide("Изображения и PDF\0*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff;*.gif;*.pdf\0Все файлы (*.*)\0*.*\0\0");
+        let title = wide("Открыть макет или PDF — StampVector");
+        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrFile = buf.as_mut_ptr();
+        ofn.nMaxFile = buf.len() as u32;
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if unsafe { GetOpenFileNameW(&mut ofn) } != 0 {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path_str = String::from_utf16_lossy(&buf[..len]);
+            if !path_str.is_empty() {
+                self.open_file(PathBuf::from(path_str));
+            }
+        }
+    }
+
+    fn save_svg_dialog(&mut self) {
+        let Some(geo) = &self.geometry else {
+            self.status_error = true;
+            self.status = "Сначала дождитесь завершения трассировки.".into();
+            self.invalidate();
+            return;
+        };
+        let Some(src) = &self.source else {
+            return;
+        };
+        let stem = src
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stamp");
+        let default_name = format!("{stem}_stamp.svg");
+        let Some(out_path) = save_file_dialog(
+            self.hwnd,
+            "Сохранить SVG — StampVector",
+            "SVG вектор (*.svg)\0*.svg\0\0",
+            "svg",
+            &default_name,
+        ) else {
+            return;
+        };
+        let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
+        match export_stamp_svg(&input).and_then(|svg| {
+            std::fs::write(&out_path, svg).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
+        }) {
+            Ok(()) => {
+                self.status_error = false;
+                self.status = format!("SVG сохранён: {}", out_path.file_name().unwrap_or_default().to_string_lossy());
+            }
+            Err(err) => {
+                self.status_error = true;
+                self.status = err;
+            }
+        }
+        self.invalidate();
+    }
+
+    fn save_png_dialog(&mut self) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let stem = src
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stamp");
+        let default_name = format!("{stem}_transparent.png");
+        let Some(out_path) = save_file_dialog(
+            self.hwnd,
+            "Сохранить прозрачный PNG — StampVector",
+            "PNG изображение (*.png)\0*.png\0\0",
+            "png",
+            &default_name,
+        ) else {
+            return;
+        };
+        match export_stamp_transparent_png(
+            src.width,
+            src.height,
+            self.binary_bgra.as_deref().map(Vec::as_slice),
+            self.geometry.as_deref(),
+            1.0,
+        )
+        .and_then(|png| {
+            std::fs::write(&out_path, png).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
+        }) {
+            Ok(()) => {
+                self.status_error = false;
+                self.status = format!("PNG сохранён: {}", out_path.file_name().unwrap_or_default().to_string_lossy());
+            }
+            Err(err) => {
+                self.status_error = true;
+                self.status = err;
+            }
+        }
+        self.invalidate();
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match read_clipboard_payload(self.hwnd) {
+            Ok(Some(ClipboardPayload::File(path))) => self.open_file(path),
+            Ok(Some(ClipboardPayload::Encoded(bytes))) => {
+                self.busy = true;
+                self.status_error = false;
+                self.status = "Вставка из буфера…".into();
+                self.worker.submit_load(WorkerCommand::LoadEncodedBytes {
+                    title: "Буфер обмена".into(),
+                    bytes,
+                    options: self.options,
+                    vector_options: self.vector_options,
+                });
+                self.invalidate();
+            }
+            Ok(Some(ClipboardPayload::RawBgra { width, height, bgra })) => {
+                self.busy = true;
+                self.status_error = false;
+                self.status = "Вставка из буфера…".into();
+                self.worker.submit_load(WorkerCommand::LoadRawBgra {
+                    title: "Буфер обмена".into(),
+                    width,
+                    height,
+                    bgra,
+                    options: self.options,
+                    vector_options: self.vector_options,
+                });
+                self.invalidate();
+            }
+            Ok(None) => {
+                self.status_error = true;
+                self.status = "В буфере обмена нет изображения.".into();
+                self.invalidate();
+            }
+            Err(err) => {
+                self.status_error = true;
+                self.status = err;
+                self.invalidate();
+            }
+        }
+    }
+
+    fn handle_worker_events(&mut self) {
+        for ev in self.worker.drain_events() {
+            match ev {
+                WorkerEvent::PdfInspected { path, bytes, info } => {
+                    self.busy = false;
+                    self.status_error = false;
+                    self.status = format!("PDF: {} стр.", info.page_count);
+                    self.pdf_modal = Some(PdfModal {
+                        path,
+                        bytes,
+                        info,
+                        page_1based: 1,
+                        dpi: 300,
+                    });
+                }
+                WorkerEvent::Loaded { image } => {
+                    self.regions.clear();
+                    self.selected_region = None;
+                    self.isolate_region_preview = false;
+                    self.next_region_id = 1;
+                    self.history = vec![self.snapshot()];
+                    self.history_index = 0;
+                    self.result_bgra = None;
+                    self.binary_bgra = None;
+                    self.vector_mask = None;
+                    self.geometry = None;
+                    self.overlay_cache = None;
+                    self.view.img_w = image.width as f64;
+                    self.view.img_h = image.height as f64;
+                    self.source = Some(image);
+                    self.compute_layout();
+                    self.fit();
+                    self.status_error = false;
+                    self.status = "Трассировка…".into();
+                }
+                WorkerEvent::Traced {
+                    gen_id,
+                    width: _,
+                    height: _,
+                    result_bgra,
+                    binary_bgra,
+                    mask,
+                    geometry,
+                    elapsed_ms,
+                    contours,
+                } => {
+                    if gen_id >= self.latest_gen {
+                        self.busy = false;
+                    }
+                    self.result_bgra = Some(result_bgra);
+                    self.binary_bgra = Some(binary_bgra);
+                    self.vector_mask = Some(mask);
+                    if let Some(geo) = geometry {
+                        self.geometry = Some(geo);
+                        self.status_error = false;
+                        self.status = format!("Готово · {elapsed_ms} мс · {contours} контуров");
+                    } else if gen_id >= self.latest_gen {
+                        self.status_error = false;
+                        self.status = format!("Предпросмотр · {elapsed_ms} мс");
+                    }
+                }
+                WorkerEvent::Error(err) => {
+                    self.busy = false;
+                    self.status_error = true;
+                    self.status = err;
+                }
+            }
+        }
+        self.invalidate();
+    }
+
+    fn ensure_overlay_bitmap(&mut self, screen_dc: HDC) {
+        let (Some(mask), Some(src)) = (&self.vector_mask, &self.source) else {
+            self.overlay_cache = None;
+            return;
+        };
+        if let Some((cached_mask, cached_color, _)) = &self.overlay_cache {
+            if Arc::ptr_eq(cached_mask, mask) && *cached_color == self.overlay_color {
+                return;
+            }
+        }
+        if let Some(bmp) = OverlayBitmap::from_mask(screen_dc, src.width, src.height, mask, self.overlay_color) {
+            self.overlay_cache = Some((mask.clone(), self.overlay_color, bmp));
+        }
+    }
+
+    fn execute_action(&mut self, action: HitAction) {
+        match action {
+            HitAction::Open => self.open_dialog(),
+            HitAction::Paste => self.paste_from_clipboard(),
+            HitAction::SaveSvg => self.save_svg_dialog(),
+            HitAction::SavePng => self.save_png_dialog(),
+            HitAction::About => show_about_dialog(self.hwnd),
+            HitAction::Compare(mode) => {
+                self.compare_mode = mode;
+                self.compute_layout();
+            }
+            HitAction::ToggleOverlayEnabled => {
+                self.overlay_enabled = !self.overlay_enabled;
+                self.overlay_only_original = false;
+                self.overlay_only_vector = false;
+            }
+            HitAction::ToggleOverlayOnlyOriginal => {
+                self.overlay_only_original = !self.overlay_only_original;
+                if self.overlay_only_original {
+                    self.overlay_only_vector = false;
+                }
+            }
+            HitAction::ToggleOverlayOnlyVector => {
+                self.overlay_only_vector = !self.overlay_only_vector;
+                if self.overlay_only_vector {
+                    self.overlay_only_original = false;
+                    self.overlay_enabled = true;
+                }
+            }
+            HitAction::OverlayColor(rgb) => {
+                self.overlay_color = rgb;
+            }
+            HitAction::Tool(t) => {
+                self.tool = t;
+                self.region_drag = None;
+            }
+            HitAction::ZoomFit => self.fit(),
+            HitAction::Zoom100 => {
+                if self.source.is_some() {
+                    let cx = self.view.area_w * 0.5;
+                    let cy = self.view.area_h * 0.5;
+                    let factor = 1.0 / self.view.zoom.max(1e-6);
+                    self.view.zoom_at(cx, cy, factor);
+                }
+            }
+            HitAction::ZoomStep(dir) => {
+                if self.source.is_some() {
+                    let factor = if dir > 0 { 1.25 } else { 1.0 / 1.25 };
+                    self.view.zoom_at(self.view.area_w * 0.5, self.view.area_h * 0.5, factor);
+                }
+            }
+            HitAction::ToggleShowPaths => {
+                self.show_paths = !self.show_paths;
+            }
+            HitAction::SelectRegion(id) => {
+                self.selected_region = id;
+                if id.is_none() {
+                    self.isolate_region_preview = false;
+                }
+            }
+            HitAction::DeleteRegion(id) => {
+                self.regions.retain(|r| r.id != id);
+                if self.selected_region == Some(id) {
+                    self.selected_region = None;
+                    self.isolate_region_preview = false;
+                }
+                self.push_history();
+                self.request_trace(true);
+            }
+            HitAction::ToggleIsolateRegion => {
+                self.isolate_region_preview = !self.isolate_region_preview;
+            }
+            HitAction::ZoomToRegion(id) => {
+                if let Some(r) = self.regions.iter().find(|r| r.id == id).cloned() {
+                    let pad = 24.0;
+                    let rw = (r.width as f64 + pad * 2.0).max(20.0);
+                    let rh = (r.height as f64 + pad * 2.0).max(20.0);
+                    let scale = (self.view.area_w / rw).min(self.view.area_h / rh).clamp(0.05, 32.0);
+                    let rcx = r.x as f64 + r.width as f64 * 0.5;
+                    let rcy = r.y as f64 + r.height as f64 * 0.5;
+                    self.view.zoom = scale;
+                    self.view.origin_x = self.view.area_w * 0.5 - rcx * scale;
+                    self.view.origin_y = self.view.area_h * 0.5 - rcy * scale;
+                }
+            }
+            HitAction::ToggleInvert => {
+                if let Some(id) = self.selected_region {
+                    if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
+                        r.options.invert = !r.options.invert;
+                    }
+                } else {
+                    self.options.invert = !self.options.invert;
+                }
+                self.push_history();
+                self.request_trace(true);
+            }
+            HitAction::StepOption(key, delta) => {
+                let (min, max) = slider_bounds(key);
+                let next = (self.slider_value(key) + delta).clamp(min, max);
+                self.set_slider_value(key, next);
+                if key != SliderKey::OverlayOpacity {
+                    self.push_history();
+                    self.request_trace(true);
+                }
+            }
+            HitAction::Undo => {
+                if self.history_index > 0 {
+                    self.history_index -= 1;
+                    let snap = self.history[self.history_index].clone();
+                    self.apply_snapshot(snap);
+                }
+            }
+            HitAction::Redo => {
+                if self.history_index + 1 < self.history.len() {
+                    self.history_index += 1;
+                    let snap = self.history[self.history_index].clone();
+                    self.apply_snapshot(snap);
+                }
+            }
+            HitAction::ResetSettings => {
+                if let Some(id) = self.selected_region {
+                    if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
+                        r.options = self.options;
+                        r.alphamax = None;
+                        r.opttolerance = None;
+                    }
+                } else {
+                    self.options = StampTraceOptions {
+                        threshold: 115,
+                        minimum_component_pixels: 2,
+                        ..StampTraceOptions::default()
+                    };
+                    self.vector_options = StampVectorOptions::default();
+                }
+                self.push_history();
+                self.request_trace(true);
+            }
+            HitAction::RestoreOriginal => {
+                if let Some(first) = self.history.first().cloned() {
+                    self.history = vec![first.clone()];
+                    self.history_index = 0;
+                    self.apply_snapshot(first);
+                }
+            }
+            HitAction::PdfPageDelta(d) => {
+                if let Some(pdf) = &mut self.pdf_modal {
+                    let next = (pdf.page_1based as i32 + d).clamp(1, pdf.info.page_count as i32) as usize;
+                    pdf.page_1based = next;
+                }
+            }
+            HitAction::PdfDpi(dpi) => {
+                if let Some(pdf) = &mut self.pdf_modal {
+                    pdf.dpi = dpi;
+                }
+            }
+            HitAction::PdfConfirm => {
+                if let Some(pdf) = self.pdf_modal.take() {
+                    self.busy = true;
+                    self.status_error = false;
+                    self.status = format!("Рендеринг стр. {} PDF ({} DPI)…", pdf.page_1based, pdf.dpi);
+                    self.worker.submit_load(WorkerCommand::LoadPdfPage {
+                        path: pdf.path,
+                        bytes: pdf.bytes,
+                        page_1based: pdf.page_1based,
+                        dpi: pdf.dpi,
+                        options: self.options,
+                        vector_options: self.vector_options,
+                    });
+                }
+            }
+            HitAction::PdfCancel => {
+                self.pdf_modal = None;
+            }
+            HitAction::Slider(..) | HitAction::Splitter | HitAction::CanvasPane(_) => {}
+        }
+        self.invalidate();
+    }
+
+    fn paint(&mut self, hdc: HDC) {
+        self.compute_layout();
+        self.ensure_overlay_bitmap(hdc);
+        if !self.backbuffer.ensure(hdc, self.client_w, self.client_h) {
+            return;
+        }
+        self.hits.clear();
+
+        let w = self.backbuffer.width;
+        let h = self.backbuffer.height;
+        let mem_dc = self.backbuffer.mem_dc;
+        let hover = self.hover_id;
+        let mut next_id = 1u32;
+
+        // 1. Background fill
+        {
+            let buf = self.backbuffer.pixels_mut();
+            fill_rect(buf, w, h, Rect::new(0, 0, w, h), BG_DARK);
+            fill_rect(buf, w, h, Rect::new(0, 0, w, HEADER_H), SURFACE);
+            fill_rect(buf, w, h, Rect::new(0, HEADER_H - 1, w, 1), BORDER);
+            fill_rect(buf, w, h, Rect::new(0, ch_footer_y(h), w, FOOTER_H), SURFACE);
+            fill_rect(buf, w, h, Rect::new(0, ch_footer_y(h), w, 1), BORDER);
+            fill_rect(buf, w, h, Rect::new(0, HEADER_H, LEFT_W, h - HEADER_H - FOOTER_H), SURFACE);
+            fill_rect(buf, w, h, Rect::new(LEFT_W - 1, HEADER_H, 1, h - HEADER_H - FOOTER_H), BORDER);
+
+            let right_x = w - self.panel_width;
+            fill_rect(buf, w, h, Rect::new(right_x - SPLITTER_W, HEADER_H, SPLITTER_W, h - HEADER_H - FOOTER_H), BG_DARK);
+            fill_rect(buf, w, h, Rect::new(right_x - 1, HEADER_H, 1, h - HEADER_H - FOOTER_H), BORDER);
+            fill_rect(buf, w, h, Rect::new(right_x, HEADER_H, self.panel_width, h - HEADER_H - FOOTER_H), SURFACE);
+            draw_seal_logo(buf, w, h, Rect::new(12, 11, 24, 24));
+        }
+
+        self.hits.push(HitItem {
+            id: next_id,
+            rect: Rect::new(w - self.panel_width - SPLITTER_W, HEADER_H, SPLITTER_W + 2, h - HEADER_H - FOOTER_H),
+            action: HitAction::Splitter,
+            enabled: true,
+            cursor: IDC_SIZEWE,
+        });
+        next_id += 1;
+
+        // 2. Canvas viewports (images + overlays via fast GDI StretchDIBits + AlphaBlend)
+        if self.source.is_none() {
+            let area = self.pane_bounds[0];
+            let card = Rect::new(area.x + (area.w - 420).max(0) / 2, area.y + (area.h - 150).max(0) / 2, 420.min(area.w - 20), 150);
+            {
+                let buf = self.backbuffer.pixels_mut();
+                rounded_rect(buf, w, h, card, 10.0, SURFACE, Some(BORDER));
+            }
+            draw_text(
+                mem_dc,
+                self.fonts.bold,
+                Rect::new(card.x + 16, card.y + 20, card.w - 32, 24),
+                "Откройте изображение или PDF-файл",
+                TEXT,
+                DT_CENTER | DT_SINGLELINE,
+            );
+            draw_text(
+                mem_dc,
+                self.fonts.small,
+                Rect::new(card.x + 16, card.y + 48, card.w - 32, 36),
+                "Перетащите файл сюда, нажмите Ctrl+O или вставьте из буфера (Ctrl+V)",
+                MUTED,
+                DT_CENTER | DT_WORDBREAK,
+            );
+            let btn = Rect::new(card.x + (card.w - 190) / 2, card.y + 96, 190, 32);
+            self.draw_btn(&mut next_id, hover, btn, "Открыть файл / PDF", true, false, true, HitAction::Open);
+        } else {
+            // Paint side-by-side divider if 2 panes
+            if self.pane_count == 2 {
+                let div_x = self.pane_bounds[0].right();
+                let buf = self.backbuffer.pixels_mut();
+                fill_rect(buf, w, h, Rect::new(div_x, HEADER_H, 4, h - HEADER_H - FOOTER_H), BORDER);
+            }
+            for pane_idx in 0..self.pane_count {
+                let vp = self.pane_bounds[pane_idx];
+                self.hits.push(HitItem {
+                    id: next_id,
+                    rect: vp,
+                    action: HitAction::CanvasPane(pane_idx),
+                    enabled: true,
+                    cursor: if self.tool == Tool::SelectRegion { IDC_CROSS } else { IDC_SIZEALL },
+                });
+                next_id += 1;
+
+                self.paint_viewport_pane(mem_dc, pane_idx, vp);
+            }
+
+            // Zoom % badge bottom-right of canvas
+            let zoom_text = format!("{:.0}%", self.fit_relative_zoom() * 100.0);
+            let last_vp = self.pane_bounds[self.pane_count - 1];
+            let badge = Rect::new(last_vp.right() - 72, last_vp.bottom() - 32, 60, 22);
+            {
+                let buf = self.backbuffer.pixels_mut();
+                rounded_rect(buf, w, h, badge, 5.0, RAISED, Some(BORDER));
+            }
+            draw_text(mem_dc, self.fonts.mono, badge, &zoom_text, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        // 3. Header controls
+        draw_text(mem_dc, self.fonts.bold, Rect::new(42, 0, 108, HEADER_H), "StampVector", TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(&mut next_id, hover, Rect::new(152, 8, 142, 30), "Открыть файл / PDF", true, false, false, HitAction::Open);
+        self.draw_btn(&mut next_id, hover, Rect::new(302, 8, 126, 30), "Вставить (Ctrl+V)", true, false, false, HitAction::Paste);
+        let has_vec = self.geometry.is_some();
+        let has_src = self.source.is_some();
+        self.draw_btn(&mut next_id, hover, Rect::new(436, 8, 126, 30), "Сохранить SVG", has_vec, false, true, HitAction::SaveSvg);
+        self.draw_btn(&mut next_id, hover, Rect::new(570, 8, 118, 30), "Сохранить PNG", has_src, false, false, HitAction::SavePng);
+        self.draw_btn(&mut next_id, hover, Rect::new(w - 118, 8, 106, 30), "О программе", true, false, false, HitAction::About);
+
+        // 4. Left Sidebar (Compare mode, Tools/Zoom, Regions)
+        self.paint_left_panel(&mut next_id, hover);
+
+        // 5. Right Sidebar (Inkscape-style parameters, Undo/Redo, Export)
+        self.paint_right_panel(&mut next_id, hover);
+
+        // 6. Status Bar
+        let fy = ch_footer_y(h);
+        let info = if let Some(src) = &self.source {
+            format!("{}  ·  {} × {}  ·  {}", src.display_name, src.width, src.height, self.status)
+        } else {
+            self.status.clone()
+        };
+        draw_text(
+            mem_dc,
+            self.fonts.small,
+            Rect::new(12, fy, w - 24, FOOTER_H),
+            &info,
+            if self.status_error { DANGER } else { MUTED },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        // 7. PDF Import Modal (if open)
+        if self.pdf_modal.is_some() {
+            self.paint_pdf_modal(&mut next_id, hover);
+        }
+
+        // 8. Final zero-flicker BitBlt to window
+        unsafe {
+            BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        }
+    }
+
+    fn paint_viewport_pane(&mut self, mem_dc: HDC, pane_idx: usize, vp: Rect) {
+        let Some(src) = self.source.clone() else {
+            return;
+        };
+        let bw = self.backbuffer.width;
+        let bh = self.backbuffer.height;
+        let px = vp.x + self.view.origin_x.round() as i32;
+        let py = vp.y + self.view.origin_y.round() as i32;
+        let pw = ((src.width as f64) * self.view.zoom).round() as i32;
+        let ph = ((src.height as f64) * self.view.zoom).round() as i32;
+
+        // Clip paper sheet to viewport
+        let paper = Rect::new(
+            px.max(vp.x),
+            py.max(vp.y),
+            (px + pw).min(vp.right()) - px.max(vp.x),
+            (py + ph).min(vp.bottom()) - py.max(vp.y),
+        );
+        if paper.w > 0 && paper.h > 0 {
+            let buf = self.backbuffer.pixels_mut();
+            fill_rect(buf, bw, bh, paper, PAPER);
+            stroke_rect(buf, bw, bh, paper, 1, PAPER_BORDER);
+        }
+
+        let overlay_mode = self.compare_mode == CompareMode::Overlay;
+        let show_orig = match self.compare_mode {
+            CompareMode::SideBySide => pane_idx == 0,
+            CompareMode::Toggle => self.toggle_show_original,
+            CompareMode::Overlay => !self.overlay_only_vector,
+        };
+
+        if show_orig {
+            blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.width as i32, src.height as i32, &src.display_bgra);
+        } else if !overlay_mode {
+            if let Some(res) = &self.result_bgra {
+                blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.width as i32, src.height as i32, res);
+            } else {
+                blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.width as i32, src.height as i32, &src.display_bgra);
+            }
+        }
+
+        if overlay_mode && self.overlay_enabled && !self.overlay_only_original {
+            if let Some((_, _, ref overlay_bmp)) = self.overlay_cache {
+                blend_overlay_image(mem_dc, vp, px, py, pw, ph, overlay_bmp, self.overlay_opacity);
+            }
+        }
+
+        let draw_contours = self.show_paths && (self.compare_mode != CompareMode::SideBySide || pane_idx == 1);
+        if draw_contours {
+            if let Some(geo) = &self.geometry {
+                let stroke = if overlay_mode { self.overlay_color } else { ACCENT };
+                paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, stroke);
+            }
+        }
+
+        // Isolate selected region dimming + region borders
+        {
+            let buf = self.backbuffer.pixels_mut();
+            if self.isolate_region_preview {
+                if let Some(r) = self.selected_region.and_then(|id| self.regions.iter().find(|x| x.id == id)) {
+                    let rx0 = (vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32).max(vp.x);
+                    let ry0 = (vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32).max(vp.y);
+                    let rx1 = (vp.x + (self.view.origin_x + (r.x + r.width) as f64 * self.view.zoom).round() as i32).min(vp.right());
+                    let ry1 = (vp.y + (self.view.origin_y + (r.y + r.height) as f64 * self.view.zoom).round() as i32).min(vp.bottom());
+                    fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, vp.y, vp.w, (ry0 - vp.y).max(0)), 0x000000, 0.45);
+                    fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, ry1, vp.w, (vp.bottom() - ry1).max(0)), 0x000000, 0.45);
+                    fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, ry0, (rx0 - vp.x).max(0), (ry1 - ry0).max(0)), 0x000000, 0.45);
+                    fill_alpha_rect(buf, bw, bh, Rect::new(rx1, ry0, (vp.right() - rx1).max(0), (ry1 - ry0).max(0)), 0x000000, 0.45);
+                }
+            }
+            for r in &self.regions {
+                let sel = self.selected_region == Some(r.id);
+                let rx = vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32;
+                let ry = vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32;
+                let rw = ((r.width as f64) * self.view.zoom).round() as i32;
+                let rh = ((r.height as f64) * self.view.zoom).round() as i32;
+                if rx < vp.right() && ry < vp.bottom() && rx + rw > vp.x && ry + rh > vp.y {
+                    stroke_rect(buf, bw, bh, Rect::new(rx, ry, rw.max(2), rh.max(2)), 2, if sel { ACCENT } else { 0x64748b });
+                }
+            }
+            if let Some((_, x0, y0, x1, y1)) = self.region_drag {
+                let dr = Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs());
+                fill_alpha_rect(buf, bw, bh, dr, ACCENT, 0.14);
+                stroke_rect(buf, bw, bh, dr, 2, ACCENT);
+            }
+        }
+
+        // Region badges text
+        for r in &self.regions {
+            let sel = self.selected_region == Some(r.id);
+            let rx = vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32;
+            let ry = vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32;
+            if vp.contains(rx.max(vp.x), (ry - 10).max(vp.y)) {
+                let tag = Rect::new(rx.max(vp.x), (ry - 20).max(vp.y + 2), 92, 18);
+                {
+                    let buf = self.backbuffer.pixels_mut();
+                    rounded_rect(buf, bw, bh, tag, 3.0, if sel { ACCENT } else { 0x475569 }, None);
+                }
+                draw_text(mem_dc, self.fonts.small, tag, &r.name, 0xffffff, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+
+        // Top-left pane badge
+        let label = match self.compare_mode {
+            CompareMode::SideBySide => if pane_idx == 0 { "Исходник" } else { "Результат (Potrace)" },
+            CompareMode::Toggle => if self.toggle_show_original { "Исходник (Space)" } else { "Результат (Space)" },
+            CompareMode::Overlay => "Наложение",
+        };
+        let pill = Rect::new(vp.x + 8, vp.y + 8, 136, 22);
+        {
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw, bh, pill, 4.0, SURFACE, Some(BORDER));
+        }
+        draw_text(mem_dc, self.fonts.small, pill, label, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    fn paint_left_panel(&mut self, next_id: &mut u32, hover: Option<u32>) {
+        let mem_dc = self.backbuffer.mem_dc;
+        let x = 10;
+        let pw = LEFT_W - 20;
+        let mut y = HEADER_H + 10;
+
+        draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "СРАВНЕНИЕ", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 20;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Рядом (2 окна)", true, self.compare_mode == CompareMode::SideBySide, false, HitAction::Compare(CompareMode::SideBySide));
+        y += 30;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Переключение", true, self.compare_mode == CompareMode::Toggle, false, HitAction::Compare(CompareMode::Toggle));
+        y += 30;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Наложение", true, self.compare_mode == CompareMode::Overlay, false, HitAction::Compare(CompareMode::Overlay));
+        y += 32;
+
+        if self.compare_mode == CompareMode::Overlay {
+            let ov_label = if self.overlay_enabled { "Наложение: вкл" } else { "Наложение: выкл" };
+            self.draw_btn(next_id, hover, Rect::new(x, y, pw, 25), ov_label, true, self.overlay_enabled, false, HitAction::ToggleOverlayEnabled);
+            y += 29;
+            let hw = (pw - 6) / 2;
+            self.draw_btn(next_id, hover, Rect::new(x, y, hw, 25), "Ориг.", true, self.overlay_only_original, false, HitAction::ToggleOverlayOnlyOriginal);
+            self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 25), "Вектор", true, self.overlay_only_vector, false, HitAction::ToggleOverlayOnlyVector);
+            y += 30;
+
+            let swatches = [0xef4444u32, 0x3b6cf6, 0x16a34a, 0xf97316, 0x000000];
+            let bw = self.backbuffer.width;
+            let bh = self.backbuffer.height;
+            for (i, &col) in swatches.iter().enumerate() {
+                let sr = Rect::new(x + (i as i32) * 32, y, 24, 20);
+                let active = self.overlay_color == col;
+                {
+                    let buf = self.backbuffer.pixels_mut();
+                    rounded_rect(buf, bw, bh, sr, 4.0, col, Some(if active { 0xffffff } else { CONTROL_BORDER }));
+                }
+                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::OverlayColor(col), enabled: true, cursor: IDC_HAND });
+                *next_id += 1;
+            }
+            y += 26;
+            let pct_str = format!("{:.0}%", self.overlay_opacity * 100.0);
+            y = self.draw_slider(next_id, hover, x, y, pw, "Прозрачность", &pct_str, SliderKey::OverlayOpacity, 0, 100, 10);
+        }
+
+        y += 6;
+        draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ИНСТРУМЕНТ И МАСШТАБ", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 20;
+        let hw = (pw - 6) / 2;
+        self.draw_btn(next_id, hover, Rect::new(x, y, hw, 26), "Рука", true, self.tool == Tool::Pan, false, HitAction::Tool(Tool::Pan));
+        self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 26), "Область", self.source.is_some(), self.tool == Tool::SelectRegion, false, HitAction::Tool(Tool::SelectRegion));
+        y += 30;
+        self.draw_btn(next_id, hover, Rect::new(x, y, hw, 26), "Вписать", self.source.is_some(), false, false, HitAction::ZoomFit);
+        self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 26), "1:1", self.source.is_some(), false, false, HitAction::Zoom100);
+        y += 30;
+        self.draw_btn(next_id, hover, Rect::new(x, y, 32, 24), "-", self.source.is_some(), false, false, HitAction::ZoomStep(-1));
+        let zoom_pct = if self.source.is_some() { format!("{:.0}%", self.fit_relative_zoom() * 100.0) } else { "—".into() };
+        draw_text(mem_dc, self.fonts.mono, Rect::new(x + 34, y, pw - 68, 24), &zoom_pct, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(x + pw - 32, y, 32, 24), "+", self.source.is_some(), false, false, HitAction::ZoomStep(1));
+        y += 29;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Показать контуры", self.geometry.is_some(), self.show_paths, false, HitAction::ToggleShowPaths);
+        y += 36;
+
+        draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (ТЕКСТ / ЛОГО)", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 20;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 25), "Весь макет", true, self.selected_region.is_none(), false, HitAction::SelectRegion(None));
+        y += 29;
+
+        let max_y = self.client_h - FOOTER_H - 34;
+        let regions = self.regions.clone();
+        for r in regions {
+            if y + 26 > max_y {
+                break;
+            }
+            let sel = self.selected_region == Some(r.id);
+            self.draw_btn(next_id, hover, Rect::new(x, y, pw - 28, 24), &r.name, true, sel, false, HitAction::SelectRegion(Some(r.id)));
+            self.draw_btn(next_id, hover, Rect::new(x + pw - 24, y, 24, 24), "×", true, false, false, HitAction::DeleteRegion(r.id));
+            y += 28;
+        }
+        if let Some(sel_id) = self.selected_region {
+            if y + 26 <= self.client_h - FOOTER_H - 6 {
+                self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "Фокус", true, self.isolate_region_preview, false, HitAction::ToggleIsolateRegion);
+                self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "Найти", true, false, false, HitAction::ZoomToRegion(sel_id));
+            }
+        }
+    }
+
+    fn paint_right_panel(&mut self, next_id: &mut u32, hover: Option<u32>) {
+        let mem_dc = self.backbuffer.mem_dc;
+        let rx = self.client_w - self.panel_width + 12;
+        let pw = self.panel_width - 24;
+        let mut y = HEADER_H + 10;
+
+        let panel_title = self
+            .selected_region
+            .and_then(|id| self.regions.iter().find(|r| r.id == id))
+            .map(|r| format!("Область: {}", r.name))
+            .unwrap_or_else(|| "Параметры макета".into());
+        draw_text(mem_dc, self.fonts.bold, Rect::new(rx, y, pw - 74, 20), &panel_title, TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if let Some(src) = &self.source {
+            let dims = format!("{}×{}", src.width, src.height);
+            draw_text(mem_dc, self.fonts.mono, Rect::new(rx + pw - 72, y, 72, 20), &dims, MUTED, DT_RIGHT | DT_SINGLELINE);
+        }
+        y += 26;
+
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ТРАССИРОВКА (КАК В INKSCAPE)", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 20;
+
+        let (opts, alphamax, opttol) = self.active_options();
+        let thr_val = format!("{:.3}", opts.threshold as f64 / 255.0).replace('.', ",");
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Порог яркости", &thr_val, SliderKey::Threshold, 0, 255, 2);
+
+        // Invert checkbox
+        {
+            let bw = self.backbuffer.width;
+            let bh = self.backbuffer.height;
+            let row_rect = Rect::new(rx, y, pw, 26);
+            let hovered = hover == Some(*next_id);
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw, bh, row_rect, 5.0, if hovered { CONTROL_HOVER } else { CONTROL }, Some(CONTROL_BORDER));
+            let chk = Rect::new(rx + 8, y + 6, 14, 14);
+            rounded_rect(buf, bw, bh, chk, 3.0, if opts.invert { ACCENT } else { SURFACE }, Some(if opts.invert { ACCENT } else { CONTROL_BORDER }));
+            if opts.invert {
+                fill_rect(buf, bw, bh, Rect::new(chk.x + 4, chk.y + 4, 6, 6), 0xffffff);
+            }
+            self.hits.push(HitItem { id: *next_id, rect: row_rect, action: HitAction::ToggleInvert, enabled: true, cursor: IDC_HAND });
+            *next_id += 1;
+        }
+        draw_text(mem_dc, self.fonts.regular, Rect::new(rx + 28, y, pw - 34, 26), "Обратить изображение", TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += 32;
+
+        let spk_val = format!("{}", opts.minimum_component_pixels);
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Пятна (мин. пикс.)", &spk_val, SliderKey::MinPixels, 0, 100, 1);
+
+        let alp_val = format!("{alphamax:.2}").replace('.', ",");
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Сглаживание углов", &alp_val, SliderKey::Alphamax, 0, 134, 5);
+
+        let opt_val = format!("{opttol:.3}").replace('.', ",");
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Оптимизация", &opt_val, SliderKey::Opttolerance, 0, 100, 2);
+
+        let thk_val = format!("{:+}", opts.thickness_pixels);
+        y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий (пикс.)", &thk_val, SliderKey::Thickness, -16, 16, 1);
+
+        y += 6;
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ПРАВКИ", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 20;
+        let hw = (pw - 6) / 2;
+        let can_undo = self.history_index > 0;
+        let can_redo = self.history_index + 1 < self.history.len();
+        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 26), "Отменить", can_undo, false, false, HitAction::Undo);
+        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 26), "Повторить", can_redo, false, false, HitAction::Redo);
+        y += 30;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 26), "Сбросить", true, false, false, HitAction::ResetSettings);
+        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 26), "К оригиналу", can_undo, false, false, HitAction::RestoreOriginal);
+        y += 36;
+
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ГОТОВЫЙ МАКЕТ", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 20;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 30), "Сохранить SVG", self.geometry.is_some(), false, true, HitAction::SaveSvg);
+        y += 34;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), "Сохранить PNG (прозр.)", self.source.is_some(), false, false, HitAction::SavePng);
+    }
+
+    fn paint_pdf_modal(&mut self, next_id: &mut u32, hover: Option<u32>) {
+        let Some(pdf) = &self.pdf_modal else {
+            return;
+        };
+        let bw = self.backbuffer.width;
+        let bh = self.backbuffer.height;
+        let mem_dc = self.backbuffer.mem_dc;
+
+        let card_w = 380;
+        let card_h = 220;
+        let cx = (bw - card_w) / 2;
+        let cy = (bh - card_h) / 2;
+        let card = Rect::new(cx, cy, card_w, card_h);
+        {
+            let buf = self.backbuffer.pixels_mut();
+            fill_alpha_rect(buf, bw, bh, Rect::new(0, 0, bw, bh), 0x000000, 0.55);
+            rounded_rect(buf, bw, bh, card, 8.0, RAISED, Some(CONTROL_BORDER));
+        }
+
+        let name = pdf.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
+        draw_text(mem_dc, self.fonts.bold, Rect::new(cx + 16, cy + 14, card_w - 32, 22), &format!("Импорт PDF · {name}"), TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        let page_str = format!("Страница {} из {}", pdf.page_1based, pdf.info.page_count);
+        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 52, 160, 26), &page_str, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let page = pdf.page_1based;
+        let total = pdf.info.page_count;
+        let dpi = pdf.dpi;
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 86, cy + 52, 32, 26), "-", page > 1, false, false, HitAction::PdfPageDelta(-1));
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 48, cy + 52, 32, 26), "+", page < total, false, false, HitAction::PdfPageDelta(1));
+
+        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 96, 120, 26), "Качество DPI:", MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(cx + 146, cy + 96, 66, 26), "150", true, dpi == 150, false, HitAction::PdfDpi(150));
+        self.draw_btn(next_id, hover, Rect::new(cx + 220, cy + 96, 66, 26), "300", true, dpi == 300, false, HitAction::PdfDpi(300));
+        self.draw_btn(next_id, hover, Rect::new(cx + 294, cy + 96, 70, 26), "600", true, dpi == 600, false, HitAction::PdfDpi(600));
+
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 220, cy + card_h - 46, 94, 30), "Отмена", true, false, false, HitAction::PdfCancel);
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 118, cy + card_h - 46, 102, 30), "Импорт", true, false, true, HitAction::PdfConfirm);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_btn(
+        &mut self,
+        next_id: &mut u32,
+        hover: Option<u32>,
+        r: Rect,
+        label: &str,
+        enabled: bool,
+        selected: bool,
+        primary: bool,
+        action: HitAction,
+    ) {
+        let id = *next_id;
+        *next_id += 1;
+        let hovered = enabled && hover == Some(id);
+        let fill = if primary {
+            if !enabled { 0x26324d } else if hovered { ACCENT_HOVER } else { ACCENT }
+        } else if selected {
+            SELECTED_BG
+        } else if hovered {
+            CONTROL_HOVER
+        } else {
+            CONTROL
+        };
+        let border = if primary {
+            if enabled { ACCENT } else { BORDER }
+        } else if selected {
+            ACCENT
+        } else {
+            CONTROL_BORDER
+        };
+        let text_col = if !enabled { MUTED } else { TEXT };
+        let bw = self.backbuffer.width;
+        let bh = self.backbuffer.height;
+        {
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw, bh, r, 5.0, fill, Some(border));
+        }
+        draw_text(self.backbuffer.mem_dc, self.fonts.regular, r, label, text_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.hits.push(HitItem {
+            id,
+            rect: r,
+            action,
+            enabled,
+            cursor: if enabled { IDC_HAND } else { IDC_ARROW },
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_slider(
+        &mut self,
+        next_id: &mut u32,
+        hover: Option<u32>,
+        x: i32,
+        y: i32,
+        w: i32,
+        label: &str,
+        value_text: &str,
+        key: SliderKey,
+        min: i32,
+        max: i32,
+        step: i32,
+    ) -> i32 {
+        let mem_dc = self.backbuffer.mem_dc;
+        draw_text(mem_dc, self.fonts.regular, Rect::new(x, y, w - 102, 22), label, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        self.draw_btn(next_id, hover, Rect::new(x + w - 98, y + 1, 22, 20), "-", true, false, false, HitAction::StepOption(key, -step));
+        draw_text(mem_dc, self.fonts.mono, Rect::new(x + w - 74, y + 1, 50, 20), value_text, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(x + w - 22, y + 1, 22, 20), "+", true, false, false, HitAction::StepOption(key, step));
+
+        let track_r = Rect::new(x, y + 25, w, 16);
+        let val = self.slider_value(key).clamp(min, max);
+        let frac = if max > min { (val - min) as f32 / (max - min) as f32 } else { 0.0 };
+        let fill_w = ((w - 8) as f32 * frac).round() as i32;
+        let thumb_cx = x as f32 + 4.0 + (w - 8) as f32 * frac;
+        let thumb_cy = y as f32 + 33.0;
+        let bw = self.backbuffer.width;
+        let bh = self.backbuffer.height;
+        let hovered = hover == Some(*next_id) || self.active_slider.is_some_and(|(k, ..)| k == key);
+        {
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw, bh, Rect::new(x, y + 31, w, 4), 2.0, BORDER, None);
+            if fill_w > 0 {
+                rounded_rect(buf, bw, bh, Rect::new(x, y + 31, fill_w + 4, 4), 2.0, ACCENT, None);
+            }
+            circle_aa(buf, bw, bh, thumb_cx, thumb_cy, if hovered { 7.0 } else { 6.0 }, ACCENT, Some(0xffffff));
+        }
+        self.hits.push(HitItem {
+            id: *next_id,
+            rect: track_r,
+            action: HitAction::Slider(key, min, max),
+            enabled: true,
+            cursor: IDC_HAND,
+        });
+        *next_id += 1;
+        y + 46
+    }
+}
+
+fn ch_footer_y(h: i32) -> i32 {
+    (h - FOOTER_H).max(HEADER_H)
+}
+
+fn slider_bounds(key: SliderKey) -> (i32, i32) {
+    match key {
+        SliderKey::Threshold => (0, 255),
+        SliderKey::MinPixels => (0, 100),
+        SliderKey::Alphamax => (0, 134),
+        SliderKey::Opttolerance => (0, 100),
+        SliderKey::Thickness => (-16, 16),
+        SliderKey::OverlayOpacity => (0, 100),
+    }
+}
+
+fn slider_value_from_x(r: Rect, mx: i32, min: i32, max: i32) -> i32 {
+    let frac = ((mx - (r.x + 4)) as f64 / (r.w - 8).max(1) as f64).clamp(0.0, 1.0);
+    (min as f64 + frac * (max - min) as f64).round() as i32
+}
+
+fn save_file_dialog(hwnd: HWND, title: &str, filter: &str, def_ext: &str, default_name: &str) -> Option<PathBuf> {
+    let mut buf = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().enumerate().take(buf.len() - 1) {
+        buf[i] = ch;
+    }
+    let title_w = wide(title);
+    let filter_w = wide(filter);
+    let ext_w = wide(def_ext);
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter_w.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.lpstrDefExt = ext_w.as_ptr();
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetSaveFileNameW(&mut ofn) } != 0 {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    } else {
+        None
+    }
+}
+
+fn show_about_dialog(hwnd: HWND) {
+    let title = wide("О программе StampVector");
+    let text = wide(
+        "StampVector — лёгкое 2D-приложение для быстрой векторизации печатей, штампов и логотипов.\n\n\
+         • Быстрый движок Potrace и нативный 2D-рендер без тяжёлых 3D-шейдеров\n\
+         • Настройки в стиле Inkscape: порог яркости, инверсия, пятна, сглаживание углов, оптимизация, толщина линий\n\
+         • Импорт PNG/JPG/BMP/TIFF/GIF, буфер обмена (Ctrl+V) и страницы PDF\n\
+         • Экспорт в чистый чёрный SVG без растра и PNG с прозрачным фоном\n\n\
+         Основано на движке OpenVector. Лицензия AGPL-3.0.",
+    );
+    unsafe {
+        MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+enum ClipboardPayload {
+    File(PathBuf),
+    Encoded(Vec<u8>),
+    RawBgra { width: usize, height: usize, bgra: Vec<u8> },
+}
+
+fn read_clipboard_payload(hwnd: HWND) -> Result<Option<ClipboardPayload>, String> {
+    unsafe {
+        let png_fmt = RegisterClipboardFormatW(wide("PNG").as_ptr());
+        if OpenClipboard(hwnd) == 0 {
+            return Err("Не удалось открыть буфер обмена Windows.".into());
+        }
+        let result = (|| -> Result<Option<ClipboardPayload>, String> {
+            if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt) != 0 {
+                let h = GetClipboardData(png_fmt);
+                if h != 0 {
+                    let size = GlobalSize(h);
+                    let ptr = GlobalLock(h) as *const u8;
+                    if !ptr.is_null() && size > 8 {
+                        let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                        GlobalUnlock(h);
+                        return Ok(Some(ClipboardPayload::Encoded(bytes)));
+                    }
+                    GlobalUnlock(h);
+                }
+            }
+            for fmt in [CF_DIBV5, CF_DIB] {
+                if IsClipboardFormatAvailable(fmt) != 0 {
+                    let h = GetClipboardData(fmt);
+                    if h != 0 {
+                        let size = GlobalSize(h);
+                        let ptr = GlobalLock(h) as *const u8;
+                        if !ptr.is_null() && size >= std::mem::size_of::<BITMAPINFOHEADER>() {
+                            let data = std::slice::from_raw_parts(ptr, size).to_vec();
+                            GlobalUnlock(h);
+                            if let Some((w, h_px, bgra)) = decode_dib(&data) {
+                                return Ok(Some(ClipboardPayload::RawBgra { width: w, height: h_px, bgra }));
+                            }
+                        } else {
+                            GlobalUnlock(h);
+                        }
+                    }
+                }
+            }
+            if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+                let h = GetClipboardData(CF_HDROP);
+                if h != 0 {
+                    let count = DragQueryFileW(h, u32::MAX, std::ptr::null_mut(), 0);
+                    if count > 0 {
+                        let len = DragQueryFileW(h, 0, std::ptr::null_mut(), 0) as usize;
+                        let mut buf = vec![0u16; len + 1];
+                        DragQueryFileW(h, 0, buf.as_mut_ptr(), buf.len() as u32);
+                        return Ok(Some(ClipboardPayload::File(PathBuf::from(String::from_utf16_lossy(&buf[..len])))));
+                    }
+                }
+            }
+            Ok(None)
+        })();
+        CloseClipboard();
+        result
+    }
+}
+
+fn decode_dib(data: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
+    if data.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(data[0..4].try_into().ok()?) as usize;
+    let width = i32::from_le_bytes(data[4..8].try_into().ok()?);
+    let height_raw = i32::from_le_bytes(data[8..12].try_into().ok()?);
+    let bpp = u16::from_le_bytes(data[14..16].try_into().ok()?) as usize;
+    let comp = u32::from_le_bytes(data[16..20].try_into().ok()?);
+    let clr_used = u32::from_le_bytes(data[32..36].try_into().ok()?) as usize;
+    if width <= 0 || height_raw == 0 || !matches!(bpp, 24 | 32 | 8) {
+        return None;
+    }
+    let w = width as usize;
+    let h = height_raw.unsigned_abs() as usize;
+    let top_down = height_raw < 0;
+    let masks_bytes = if comp == BI_BITFIELDS && bi_size == 40 { 12 } else { 0 };
+    let pal_bytes = if bpp == 8 { (if clr_used == 0 { 256 } else { clr_used }) * 4 } else { 0 };
+    let px_off = bi_size + masks_bytes + pal_bytes;
+    let stride = ((w * bpp + 31) / 32) * 4;
+    if px_off + stride * h > data.len() {
+        return None;
+    }
+    let pal = &data[bi_size + masks_bytes..px_off];
+    let pixels = &data[px_off..];
+    let mut out = vec![255u8; w * h * 4];
+    let mut any_alpha_nonzero = false;
+    for y in 0..h {
+        let src_row = if top_down { y } else { h - 1 - y };
+        let row = &pixels[src_row * stride..];
+        for x in 0..w {
+            let di = (y * w + x) * 4;
+            match bpp {
+                32 => {
+                    let si = x * 4;
+                    let a = row[si + 3];
+                    if a != 0 {
+                        any_alpha_nonzero = true;
+                    }
+                    out[di..di + 4].copy_from_slice(&[row[si], row[si + 1], row[si + 2], a]);
+                }
+                24 => {
+                    let si = x * 3;
+                    out[di..di + 4].copy_from_slice(&[row[si], row[si + 1], row[si + 2], 255]);
+                }
+                8 => {
+                    let idx = row[x] as usize * 4;
+                    if idx + 3 < pal.len() {
+                        out[di..di + 4].copy_from_slice(&[pal[idx], pal[idx + 1], pal[idx + 2], 255]);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if bpp == 32 && !any_alpha_nonzero {
+        for p in out.chunks_exact_mut(4) {
+            p[3] = 255;
+        }
+    }
+    Some((w, h, out))
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_CREATE {
+        return 0;
+    }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWL_USERDATA) } as *mut AppState;
+    if ptr.is_null() {
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    let app = unsafe { &mut *ptr };
+
+    match msg {
+        WM_GETMINMAXINFO => {
+            let mmi = unsafe { &mut *(lparam as *mut MINMAXINFO) };
+            mmi.ptMinTrackSize.x = 920;
+            mmi.ptMinTrackSize.y = 600;
+            0
+        }
+        WM_SIZE => {
+            app.client_w = (lparam & 0xffff) as i16 as i32;
+            app.client_h = ((lparam >> 16) & 0xffff) as i16 as i32;
+            app.compute_layout();
+            app.invalidate();
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = unsafe { std::mem::zeroed() };
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if hdc != 0 {
+                app.paint(hdc);
+                unsafe { EndPaint(hwnd, &ps) };
+            }
+            0
+        }
+        WM_APP_WORKER => {
+            app.handle_worker_events();
+            0
+        }
+        0x0113 /* WM_TIMER */ => {
+            if wparam == TIMER_TRACE_RELEASE {
+                unsafe { KillTimer(hwnd, TIMER_TRACE_RELEASE) };
+                if app.pending_final_trace {
+                    app.pending_final_trace = false;
+                    app.request_trace(true);
+                }
+            }
+            0
+        }
+        WM_SETCURSOR => {
+            if (lparam & 0xffff) as isize == HTCLIENT {
+                let mut pt = POINT::default();
+                let mut rc = RECT::default();
+                unsafe { GetClientRect(hwnd, &mut rc) };
+                let cursor_id = app
+                    .hover_id
+                    .and_then(|id| app.hits.iter().find(|h| h.id == id))
+                    .map(|h| h.cursor)
+                    .unwrap_or(IDC_ARROW);
+                let _ = (&mut pt, &mut rc);
+                unsafe { SetCursor(LoadCursorW(0, cursor_id as *const u16)) };
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            unsafe { SetCapture(hwnd) };
+
+            if app.pdf_modal.is_some() {
+                if let Some(hit) = app.hits.iter().rev().find(|h| h.enabled && h.rect.contains(x, y)) {
+                    let act = hit.action.clone();
+                    app.execute_action(act);
+                }
+                return 0;
+            }
+
+            if let Some(hit) = app.hits.iter().rev().find(|h| h.enabled && h.rect.contains(x, y)) {
+                let action = hit.action.clone();
+                let rect = hit.rect;
+                match action {
+                    HitAction::Splitter => {
+                        app.splitter_drag = Some((x, app.panel_width));
+                    }
+                    HitAction::Slider(key, min, max) => {
+                        app.active_slider = Some((key, min, max, rect));
+                        let val = slider_value_from_x(rect, x, min, max);
+                        app.set_slider_value(key, val);
+                        if key != SliderKey::OverlayOpacity {
+                            app.request_trace(!key.is_raster_only());
+                        } else {
+                            app.invalidate();
+                        }
+                    }
+                    HitAction::CanvasPane(pane_idx) => {
+                        if app.source.is_some() {
+                            if app.tool == Tool::SelectRegion {
+                                app.region_drag = Some((pane_idx, x, y, x, y));
+                            } else {
+                                app.pan_drag = Some((x, y, app.view.origin_x, app.view.origin_y));
+                            }
+                            app.invalidate();
+                        }
+                    }
+                    other => app.execute_action(other),
+                }
+            }
+            0
+        }
+        WM_MBUTTONDOWN | WM_RBUTTONDOWN => {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            if app.source.is_some() && app.pdf_modal.is_none() {
+                unsafe { SetCapture(hwnd) };
+                app.pan_drag = Some((x, y, app.view.origin_x, app.view.origin_y));
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            let x = (lparam & 0xffff) as i16 as i32;
+            let y = ((lparam >> 16) & 0xffff) as i16 as i32;
+            if !app.mouse_tracking {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe { TrackMouseEvent(&mut tme) };
+                app.mouse_tracking = true;
+            }
+
+            if let Some((start_x, start_w)) = app.splitter_drag {
+                app.panel_width = start_w + (start_x - x);
+                app.compute_layout();
+                app.invalidate();
+                return 0;
+            }
+            if let Some((key, min, max, rect)) = app.active_slider {
+                let val = slider_value_from_x(rect, x, min, max);
+                if app.slider_value(key) != val {
+                    app.set_slider_value(key, val);
+                    if key == SliderKey::OverlayOpacity {
+                        app.invalidate();
+                    } else if key.is_raster_only() {
+                        app.request_trace(false);
+                    } else {
+                        app.pending_final_trace = true;
+                        unsafe { SetTimer(hwnd, TIMER_TRACE_RELEASE, 95, std::ptr::null()) };
+                        app.invalidate();
+                    }
+                }
+                return 0;
+            }
+            if let Some((sx, sy, ox, oy)) = app.pan_drag {
+                app.view.origin_x = ox + (x - sx) as f64;
+                app.view.origin_y = oy + (y - sy) as f64;
+                app.invalidate();
+                return 0;
+            }
+            if let Some((pane_idx, sx, sy, _, _)) = app.region_drag {
+                app.region_drag = Some((pane_idx, sx, sy, x, y));
+                app.invalidate();
+                return 0;
+            }
+
+            let next_hover = app
+                .hits
+                .iter()
+                .rev()
+                .find(|h| h.enabled && h.rect.contains(x, y))
+                .map(|h| h.id);
+            if next_hover != app.hover_id {
+                app.hover_id = next_hover;
+                app.invalidate();
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            app.mouse_tracking = false;
+            if app.hover_id.take().is_some() {
+                app.invalidate();
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => {
+            unsafe { ReleaseCapture() };
+            if app.splitter_drag.take().is_some() {
+                app.invalidate();
+            }
+            if let Some((key, ..)) = app.active_slider.take() {
+                unsafe { KillTimer(hwnd, TIMER_TRACE_RELEASE) };
+                app.pending_final_trace = false;
+                if key != SliderKey::OverlayOpacity {
+                    app.push_history();
+                    app.request_trace(true);
+                } else {
+                    app.invalidate();
+                }
+            }
+            app.pan_drag = None;
+            if let Some((pane_idx, x0, y0, x1, y1)) = app.region_drag.take() {
+                if let Some(src) = &app.source {
+                    let vp = app.pane_bounds[pane_idx.min(app.pane_count - 1)];
+                    let ix0 = ((x0.min(x1) - vp.x) as f64 - app.view.origin_x) / app.view.zoom;
+                    let iy0 = ((y0.min(y1) - vp.y) as f64 - app.view.origin_y) / app.view.zoom;
+                    let ix1 = ((x0.max(x1) - vp.x) as f64 - app.view.origin_x) / app.view.zoom;
+                    let iy1 = ((y0.max(y1) - vp.y) as f64 - app.view.origin_y) / app.view.zoom;
+                    let rx = ix0.floor().clamp(0.0, src.width as f64) as usize;
+                    let ry = iy0.floor().clamp(0.0, src.height as f64) as usize;
+                    let rx2 = ix1.ceil().clamp(0.0, src.width as f64) as usize;
+                    let ry2 = iy1.ceil().clamp(0.0, src.height as f64) as usize;
+                    let rw = rx2.saturating_sub(rx);
+                    let rh = ry2.saturating_sub(ry);
+                    if rw >= 8 && rh >= 8 {
+                        let id = app.next_region_id;
+                        app.next_region_id += 1;
+                        app.regions.push(StampRegion {
+                            id,
+                            name: format!("Область {id}"),
+                            x: rx,
+                            y: ry,
+                            width: rw,
+                            height: rh,
+                            options: app.options,
+                            alphamax: Some(app.vector_options.alphamax),
+                            opttolerance: Some(app.vector_options.opttolerance),
+                            smoothness: None,
+                            curve_complexity: None,
+                            detect_corners: None,
+                        });
+                        app.selected_region = Some(id);
+                        app.tool = Tool::Pan;
+                        app.push_history();
+                        app.request_trace(true);
+                    }
+                }
+                app.invalidate();
+            }
+            0
+        }
+        WM_MOUSEWHEEL => {
+            if app.source.is_none() || app.pdf_modal.is_some() {
+                return 0;
+            }
+            let delta = ((wparam >> 16) as u16) as i16 as f64;
+            let mut pt = POINT {
+                x: (lparam & 0xffff) as i16 as i32,
+                y: ((lparam >> 16) & 0xffff) as i16 as i32,
+            };
+            unsafe { ScreenToClient(hwnd, &mut pt) };
+            for i in 0..app.pane_count {
+                let vp = app.pane_bounds[i];
+                if vp.contains(pt.x, pt.y) {
+                    let notches = delta / 120.0;
+                    let factor = 1.15f64.powf(notches);
+                    app.view.zoom_at((pt.x - vp.x) as f64, (pt.y - vp.y) as f64, factor);
+                    app.invalidate();
+                    break;
+                }
+            }
+            0
+        }
+        WM_DROPFILES => {
+            let hdrop = wparam as HDROP;
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0) };
+            if count > 0 {
+                let len = unsafe { DragQueryFileW(hdrop, 0, std::ptr::null_mut(), 0) } as usize;
+                let mut buf = vec![0u16; len + 1];
+                unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
+                let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+                app.open_file(path);
+            }
+            unsafe { DragFinish(hdrop) };
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam as i32;
+            let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+            let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
+            if vk == VK_ESCAPE {
+                if app.pdf_modal.take().is_some() || app.region_drag.take().is_some() {
+                    app.invalidate();
+                }
+                return 0;
+            }
+            if ctrl {
+                match vk {
+                    0x4F /* O */ => app.execute_action(HitAction::Open),
+                    0x56 /* V */ => app.execute_action(HitAction::Paste),
+                    0x53 /* S */ => app.execute_action(HitAction::SaveSvg),
+                    0x5A /* Z */ => app.execute_action(if shift { HitAction::Redo } else { HitAction::Undo }),
+                    0x59 /* Y */ => app.execute_action(HitAction::Redo),
+                    _ => {}
+                }
+                return 0;
+            }
+            if vk == VK_SPACE && app.pdf_modal.is_none() {
+                match app.compare_mode {
+                    CompareMode::Toggle => {
+                        app.toggle_show_original = !app.toggle_show_original;
+                        app.invalidate();
+                    }
+                    CompareMode::Overlay => {
+                        app.execute_action(HitAction::ToggleOverlayEnabled);
+                    }
+                    CompareMode::SideBySide => {}
+                }
+            }
+            0
+        }
+        WM_CLOSE => {
+            unsafe { DestroyWindow(hwnd) };
+            0
+        }
+        WM_DESTROY => {
+            unsafe { PostQuitMessage(0) };
+            0
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+pub fn run(initial_input: Option<PathBuf>) -> i32 {
+    unsafe {
+        SetProcessDPIAware();
+        let hinstance = GetModuleHandleW(std::ptr::null());
+        let class_name = wide("StampVectorWin2D");
+        let title = wide("StampVector");
+        let icon = LoadIconW(hinstance, 1 as *const u16);
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: icon,
+            hCursor: LoadCursorW(0, IDC_ARROW as *const u16),
+            hbrBackground: 0,
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+            hIconSm: icon,
+        };
+        RegisterClassExW(&wc);
+
+        let sw = GetSystemMetrics(SM_CXSCREEN).max(1024);
+        let sh = GetSystemMetrics(SM_CYSCREEN).max(700);
+        let ww = (sw - 64).min(1340);
+        let wh = (sh - 72).min(860);
+        let wx = ((sw - ww) / 2).max(0);
+        let wy = ((sh - wh) / 2).max(0);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_ACCEPTFILES,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            wx,
+            wy,
+            ww,
+            wh,
+            0,
+            0,
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd == 0 {
+            return 1;
+        }
+
+        let dark: i32 = 1;
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const c_void,
+            std::mem::size_of::<i32>() as u32,
+        );
+        DragAcceptFiles(hwnd, 1);
+
+        let mut state = Box::new(AppState::new(hwnd));
+        let mut rc = RECT::default();
+        GetClientRect(hwnd, &mut rc);
+        state.client_w = rc.right - rc.left;
+        state.client_h = rc.bottom - rc.top;
+        state.compute_layout();
+
+        let state_ptr = &mut *state as *mut AppState;
+        SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
+
+        if let Some(path) = initial_input {
+            state.open_file(path);
+        }
+
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        SetWindowLongPtrW(hwnd, GWL_USERDATA, 0);
+        drop(state);
+        0
+    }
+}
+
+pub fn run_smoke(input: &Path, output: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(input).map_err(|e| format!("Не удалось открыть {}: {e}", input.display()))?;
+    let decoded = openvector::image_input::decode_image(&bytes).map_err(|e| e.to_string())?;
+    let options = StampTraceOptions {
+        threshold: 115,
+        minimum_component_pixels: 2,
+        ..StampTraceOptions::default()
+    };
+    let (_, geometry) = openvector::stamp_trace::trace_stamp_with_regions(
+        decoded.width,
+        decoded.height,
+        &decoded.bgra,
+        options,
+        StampVectorOptions::default(),
+        &[],
+        None,
+    )?;
+    let vec_in = VectorOutputInput::new(&geometry, decoded.width as i64, decoded.height as i64);
+    let svg = export_stamp_svg(&vec_in).map_err(|e| e.to_string())?;
+    std::fs::write(output, svg).map_err(|e| format!("Ошибка записи {}: {e}", output.display()))
+}

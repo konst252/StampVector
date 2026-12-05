@@ -98,6 +98,8 @@ struct RawLoop {
 fn decompose_paths(width: usize, height: usize, orig: &[bool], turdsize: usize) -> Vec<RawLoop> {
     let mut bm = orig.to_vec();
     let mut loops = Vec::new();
+    let mut crossings: Vec<(i32, i32)> = Vec::new();
+    let mut pts: Vec<IPoint> = Vec::with_capacity(256);
     let w = width as i32;
     let h = height as i32;
 
@@ -121,7 +123,7 @@ fn decompose_paths(width: usize, height: usize, orig: &[bool], turdsize: usize) 
             let mut vy = start_y;
             let mut dx = 0i32;
             let mut dy = 1i32;
-            let mut pts = Vec::with_capacity(64);
+            pts.clear();
             let mut min_x = vx;
             let mut min_y = vy;
             let mut max_x = vx;
@@ -179,9 +181,8 @@ fn decompose_paths(width: usize, height: usize, orig: &[bool], turdsize: usize) 
             }
 
             // XOR interior pixels using exact scanline crossings of vertical segments.
-            let span_h = (max_y - min_y).max(0) as usize;
-            if span_h > 0 {
-                let mut crossings = vec![Vec::<i32>::new(); span_h];
+            if max_y > min_y {
+                crossings.clear();
                 let n = pts.len();
                 let mut area2: i64 = 0;
                 for i in 0..n {
@@ -190,30 +191,27 @@ fn decompose_paths(width: usize, height: usize, orig: &[bool], turdsize: usize) 
                     area2 += a.x as i64 * b.y as i64 - b.x as i64 * a.y as i64;
                     if a.x == b.x && a.y != b.y {
                         let row = a.y.min(b.y);
-                        if row >= min_y && row < max_y {
-                            crossings[(row - min_y) as usize].push(a.x);
+                        if row >= 0 && row < h {
+                            crossings.push((row, a.x));
                         }
                     }
                 }
-                for (r, xs) in crossings.iter_mut().enumerate() {
-                    if xs.is_empty() {
+                crossings.sort_unstable();
+                for pair in crossings.chunks_exact(2) {
+                    if pair[0].0 != pair[1].0 {
                         continue;
                     }
-                    xs.sort_unstable();
-                    let row_y = (min_y + r as i32) as usize;
-                    for pair in xs.chunks_exact(2) {
-                        let x0 = pair[0].max(0) as usize;
-                        let x1 = pair[1].min(w) as usize;
-                        for x in x0..x1 {
-                            let idx = row_y * width + x;
-                            bm[idx] = !bm[idx];
-                        }
+                    let row_offset = pair[0].0 as usize * width;
+                    let x0 = pair[0].1.max(0) as usize;
+                    let x1 = pair[1].1.min(w) as usize;
+                    for x in x0..x1 {
+                        bm[row_offset + x] = !bm[row_offset + x];
                     }
                 }
                 let area = (area2.abs() / 2) as usize;
                 if area > turdsize && pts.len() >= 4 {
                     loops.push(RawLoop {
-                        pts,
+                        pts: pts.clone(),
                         is_outer,
                         area,
                         bbox: [min_x, min_y, max_x, max_y],
@@ -260,14 +258,6 @@ fn cprod(p0: DPoint, p1: DPoint, p2: DPoint, p3: DPoint) -> f64 {
     let x2 = p3.x - p2.x;
     let y2 = p3.y - p2.y;
     x1 * y2 - x2 * y1
-}
-
-fn iprod(p0: DPoint, p1: DPoint, p2: DPoint) -> f64 {
-    let x1 = p1.x - p0.x;
-    let y1 = p1.y - p0.y;
-    let x2 = p2.x - p0.x;
-    let y2 = p2.y - p0.y;
-    x1 * x2 + y1 * y2
 }
 
 fn ddist(p: DPoint, q: DPoint) -> f64 {
@@ -724,12 +714,17 @@ fn build_fitted_geometry(width: usize, height: usize, loops: &[TracedLoop]) -> F
     }
 
     // Determine parent index for holes (`!is_outer`) and nested islands (`is_outer` inside a hole).
+    // Sort indices by area ascending so the first enclosing loop of opposite parity is the tightest parent.
+    let mut by_area: Vec<usize> = (0..loops.len()).collect();
+    by_area.sort_unstable_by_key(|&i| loops[i].area);
     let mut parents = vec![-1i32; loops.len()];
-    for (idx, lp) in loops.iter().enumerate() {
+    for pos in 0..by_area.len() {
+        let idx = by_area[pos];
+        let lp = &loops[idx];
         let probe = segment_end(lp.segments[0]);
-        let mut best_parent: Option<(usize, usize)> = None;
-        for (cand_idx, cand) in loops.iter().enumerate() {
-            if cand_idx == idx || cand.area <= lp.area || cand.is_outer == lp.is_outer {
+        for &cand_idx in &by_area[pos + 1..] {
+            let cand = &loops[cand_idx];
+            if cand.area <= lp.area || cand.is_outer == lp.is_outer {
                 continue;
             }
             if probe.x >= cand.bbox[0] as f64
@@ -738,13 +733,9 @@ fn build_fitted_geometry(width: usize, height: usize, loops: &[TracedLoop]) -> F
                 && probe.y <= cand.bbox[3] as f64
                 && loop_contains_point(cand, probe)
             {
-                if best_parent.is_none_or(|(_, best_area)| cand.area < best_area) {
-                    best_parent = Some((cand_idx, cand.area));
-                }
+                parents[idx] = cand_idx as i32;
+                break;
             }
-        }
-        if let Some((p, _)) = best_parent {
-            parents[idx] = p as i32;
         }
     }
 

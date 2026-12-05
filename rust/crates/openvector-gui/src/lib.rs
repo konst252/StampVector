@@ -19,3 +19,6 @@ pub use app::OpenVectorApp;
 
 #[cfg(target_os = "wasi")]
 mod browser;
+
+#[cfg(target_os = "windows")]
+pub mod win2d;
