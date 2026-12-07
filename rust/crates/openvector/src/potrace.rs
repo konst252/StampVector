@@ -285,14 +285,6 @@ fn dpara(p0: DPoint, p1: DPoint, p2: DPoint) -> f64 {
     x1 * y2 - x2 * y1
 }
 
-fn cprod(p0: DPoint, p1: DPoint, p2: DPoint, p3: DPoint) -> f64 {
-    let x1 = p1.x - p0.x;
-    let y1 = p1.y - p0.y;
-    let x2 = p3.x - p2.x;
-    let y2 = p3.y - p2.y;
-    x1 * y2 - x2 * y1
-}
-
 fn ddist(p: DPoint, q: DPoint) -> f64 {
     ((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt()
 }
@@ -611,9 +603,12 @@ fn vectorize_grid_loop(
             } else {
                 -1.0
             };
-            // Only preserve sharp corners on large turns (>~38 deg); keep gentle curve arcs smooth.
-            if leg > smooth_max_step && cos_turn < 0.78 {
-                alphamax.min(0.75)
+            // Keep sharp geometric turns crisp when both legs exceed `smooth_max_step`;
+            // keep gentle curve segments (`cos_turn >= 0.78`, <~38 deg) smooth.
+            if leg > smooth_max_step && cos_turn <= 0.25 {
+                0.0
+            } else if leg > smooth_max_step && cos_turn < 0.78 {
+                alphamax.min(0.45)
             } else {
                 alphamax
             }
@@ -630,10 +625,9 @@ fn vectorize_grid_loop(
         }
     }
 
-    // 6. Curve optimization (`opticurve`): 2-pass Bezier merging for smoother sweeping arches.
+    // 6. Curve optimization (`opticurve`): greedy multi-segment cubic Bezier merging with wrap-around.
     let segments = if opticurve && opttolerance > 0.0 {
-        let pass1 = optimize_curves(&curve, opttolerance * 0.65);
-        optimize_curves(&pass1, opttolerance * 0.65)
+        optimize_curves(&curve, opttolerance)
     } else {
         curve
     };
@@ -673,20 +667,63 @@ fn snap_vertex_to_luma(mut p: DPoint, vx: f64, vy: f64, guide: &LumaEdgeGuide<'_
     if guide.width < 2 || guide.height < 2 {
         return p;
     }
+    let w = guide.width as f64;
+    let h = guide.height as f64;
+    let pin_x = vx <= 0.0 || vx >= w;
+    let pin_y = vy <= 0.0 || vy >= h;
+    if pin_x && pin_y {
+        return DPoint::new(vx, vy);
+    }
+
     let target = guide.threshold as f64;
     let min_x = (vx - 0.48).max(0.0);
-    let max_x = (vx + 0.48).min(guide.width as f64);
+    let max_x = (vx + 0.48).min(w);
     let min_y = (vy - 0.48).max(0.0);
-    let max_y = (vy + 0.48).min(guide.height as f64);
-    for _ in 0..2 {
+    let max_y = (vy + 0.48).min(h);
+    const MAX_STEP_PX: f64 = 0.35;
+
+    for _ in 0..3 {
         let (val, gx, gy) = sample_luma_and_grad(guide, p.x, p.y);
-        let g2 = gx * gx + gy * gy;
+        let err = (val - target).abs();
+        if err < 0.25 {
+            break;
+        }
+        let eff_gx = if pin_x { 0.0 } else { gx };
+        let eff_gy = if pin_y { 0.0 } else { gy };
+        let g2 = eff_gx * eff_gx + eff_gy * eff_gy;
         if g2 < 25.0 {
             break;
         }
-        let step = ((target - val) / g2).clamp(-0.35, 0.35);
-        p.x = (p.x + step * gx).clamp(min_x, max_x);
-        p.y = (p.y + step * gy).clamp(min_y, max_y);
+        let inv_g2 = (target - val) / g2;
+        let mut dx = inv_g2 * eff_gx;
+        let mut dy = inv_g2 * eff_gy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist > MAX_STEP_PX {
+            let scale = MAX_STEP_PX / dist;
+            dx *= scale;
+            dy *= scale;
+        }
+
+        let cand = DPoint::new(
+            if pin_x { vx } else { (p.x + dx).clamp(min_x, max_x) },
+            if pin_y { vy } else { (p.y + dy).clamp(min_y, max_y) },
+        );
+        let (next_val, _, _) = sample_luma_and_grad(guide, cand.x, cand.y);
+        if (next_val - target).abs() <= err {
+            p = cand;
+        } else {
+            // Half-step backtracking protects thin 1px strokes from jumping onto the opposite edge.
+            let half = DPoint::new(
+                if pin_x { vx } else { (p.x + 0.5 * dx).clamp(min_x, max_x) },
+                if pin_y { vy } else { (p.y + 0.5 * dy).clamp(min_y, max_y) },
+            );
+            let (half_val, _, _) = sample_luma_and_grad(guide, half.x, half.y);
+            if (half_val - target).abs() < err {
+                p = half;
+            } else {
+                break;
+            }
+        }
     }
     p
 }
@@ -805,41 +842,197 @@ fn segment_end(seg: CurveTag) -> DPoint {
     }
 }
 
+fn try_merge_bezier_run(
+    ordered: &[CurveTag],
+    initial_start: DPoint,
+    end_idx: usize,
+    start_idx: usize,
+    tolerance: f64,
+) -> Option<CurveTag> {
+    let count = end_idx - start_idx + 1;
+    if count < 2 {
+        return None;
+    }
+    let p0 = initial_start;
+    let (c1_first, _, _) = match ordered[start_idx] {
+        CurveTag::Bezier(c1, c2, end) => (c1, c2, end),
+        CurveTag::Corner(_, _) => return None,
+    };
+    let (_, c2_last, p3) = match ordered[end_idx] {
+        CurveTag::Bezier(c1, c2, end) => (c1, c2, end),
+        CurveTag::Corner(_, _) => return None,
+    };
+
+    let chord = ddist(p0, p3);
+    if chord <= 1e-4 {
+        return None;
+    }
+
+    let t0x = c1_first.x - p0.x;
+    let t0y = c1_first.y - p0.y;
+    let t0_len = (t0x * t0x + t0y * t0y).sqrt();
+    let t3x = c2_last.x - p3.x;
+    let t3y = c2_last.y - p3.y;
+    let t3_len = (t3x * t3x + t3y * t3y).sqrt();
+    if t0_len <= 1e-6 || t3_len <= 1e-6 {
+        return None;
+    }
+    let u0 = DPoint::new(t0x / t0_len, t0y / t0_len);
+    let u3 = DPoint::new(t3x / t3_len, t3y / t3_len);
+
+    // Reject arcs turning more than ~110 deg or containing an inflection relative to the chord.
+    let fwd_dot = u0.x * (-u3.x) + u0.y * (-u3.y);
+    if fwd_dot < -0.35 {
+        return None;
+    }
+    let s0 = dpara(p0, DPoint::new(p0.x + u0.x, p0.y + u0.y), p3);
+    let s1 = dpara(p0, DPoint::new(p3.x + u3.x, p3.y + u3.y), p3);
+    if (s0 > 1e-6 && s1 < -1e-6) || (s0 < -1e-6 && s1 > 1e-6) {
+        return None;
+    }
+
+    // Sample interior points along the Bezier chain and parameterize by cumulative chord length.
+    let mut samples: Vec<DPoint> = Vec::with_capacity(count * 4);
+    let mut seg_start = p0;
+    for seg in &ordered[start_idx..=end_idx] {
+        let (c1, c2, seg_end) = match *seg {
+            CurveTag::Bezier(c1, c2, end) => (c1, c2, end),
+            CurveTag::Corner(_, _) => return None,
+        };
+        for &u in &[0.25, 0.5, 0.75, 1.0] {
+            samples.push(bezier(u, seg_start, c1, c2, seg_end));
+        }
+        seg_start = seg_end;
+    }
+    // Exclude final endpoint `p3` from interior least-squares samples.
+    samples.pop();
+    if samples.is_empty() {
+        return None;
+    }
+
+    let mut cum = Vec::with_capacity(samples.len() + 1);
+    let mut total_len = 0.0;
+    let mut prev = p0;
+    for &q in &samples {
+        total_len += ddist(prev, q);
+        cum.push(total_len);
+        prev = q;
+    }
+    total_len += ddist(prev, p3);
+    if total_len <= 1e-6 {
+        return None;
+    }
+
+    // Solve 2x2 normal equations for optimal handle lengths (alpha, beta) along (u0, u3).
+    let mut m00 = 0.0;
+    let mut m01 = 0.0;
+    let mut m11 = 0.0;
+    let mut rhs0 = 0.0;
+    let mut rhs1 = 0.0;
+    for (idx, &q) in samples.iter().enumerate() {
+        let t = cum[idx] / total_len;
+        let s = 1.0 - t;
+        let b0_w = s * s * s + 3.0 * s * s * t;
+        let b3_w = 3.0 * s * t * t + t * t * t;
+        let base_x = b0_w * p0.x + b3_w * p3.x;
+        let base_y = b0_w * p0.y + b3_w * p3.y;
+        let dx = q.x - base_x;
+        let dy = q.y - base_y;
+
+        let wa = 3.0 * s * s * t;
+        let wb = 3.0 * s * t * t;
+        let ax = wa * u0.x;
+        let ay = wa * u0.y;
+        let bx = wb * u3.x;
+        let by = wb * u3.y;
+
+        m00 += ax * ax + ay * ay;
+        m01 += ax * bx + ay * by;
+        m11 += bx * bx + by * by;
+        rhs0 += ax * dx + ay * dy;
+        rhs1 += bx * dx + by * dy;
+    }
+
+    let det = m00 * m11 - m01 * m01;
+    if det.abs() <= 1e-12 {
+        return None;
+    }
+    let alpha = (rhs0 * m11 - rhs1 * m01) / det;
+    let beta = (m00 * rhs1 - m01 * rhs0) / det;
+    if !(alpha > 0.02 * chord && beta > 0.02 * chord && alpha <= 1.25 * chord && beta <= 1.25 * chord) {
+        return None;
+    }
+
+    let new_c1 = DPoint::new(p0.x + alpha * u0.x, p0.y + alpha * u0.y);
+    let new_c2 = DPoint::new(p3.x + beta * u3.x, p3.y + beta * u3.y);
+
+    // Ensure every sampled point stays within tolerance of the merged cubic.
+    for (idx, &q) in samples.iter().enumerate() {
+        let t = cum[idx] / total_len;
+        let fit = bezier(t, p0, new_c1, new_c2, p3);
+        if ddist(fit, q) > tolerance {
+            return None;
+        }
+    }
+
+    Some(CurveTag::Bezier(new_c1, new_c2, p3))
+}
+
 fn optimize_curves(segments: &[CurveTag], tolerance: f64) -> Vec<CurveTag> {
     let m = segments.len();
-    if m < 3 {
+    if m < 4 || tolerance <= 0.0 {
         return segments.to_vec();
     }
+
+    // Start immediately after a Corner when one exists so smooth runs don't split across index 0.
+    let start_offset = segments
+        .iter()
+        .position(|s| matches!(s, CurveTag::Corner(_, _)))
+        .map(|pos| (pos + 1) % m)
+        .unwrap_or(0);
+    let ordered: Vec<CurveTag> = (0..m).map(|k| segments[(start_offset + k) % m]).collect();
+
     let mut out = Vec::with_capacity(m);
     let mut i = 0usize;
     while i < m {
-        if i + 1 < m {
-            if let (CurveTag::Bezier(c1, c2, mid), CurveTag::Bezier(c3, c4, end)) =
-                (segments[i], segments[i + 1])
-            {
-                let start = segment_end(segments[(i + m - 1) % m]);
-                // Check if two consecutive smooth cubics can merge into one cubic.
-                let t_c1 = interval(2.0, start, c1);
-                let t_c2 = interval(2.0, end, c4);
-                let chord = ddist(start, end).max(1e-6);
-                let handles_ok = ddist(start, t_c1) <= chord * 1.5 && ddist(end, t_c2) <= chord * 1.5;
-                let s0 = dpara(start, c1, end);
-                let s1 = dpara(start, c4, end);
-                let same_side = (s0 >= 0.0 && s1 >= 0.0) || (s0 <= 0.0 && s1 <= 0.0);
-                let merged_mid = bezier(0.5, start, t_c1, t_c2, end);
-                let err = ddist(merged_mid, mid)
-                    + ddist(bezier(0.25, start, t_c1, t_c2, end), bezier(0.5, start, c1, c2, mid)) * 0.5
-                    + ddist(bezier(0.75, start, t_c1, t_c2, end), bezier(0.5, mid, c3, c4, end)) * 0.5;
-                if handles_ok && same_side && err <= tolerance && cprod(start, t_c1, t_c2, end).abs() > 1e-6 {
-                    out.push(CurveTag::Bezier(t_c1, t_c2, end));
-                    i += 2;
-                    continue;
-                }
+        if !matches!(ordered[i], CurveTag::Bezier(_, _, _)) {
+            out.push(ordered[i]);
+            i += 1;
+            continue;
+        }
+        let run_start_pt = segment_end(ordered[(i + m - 1) % m]);
+        let mut best_end = i;
+        let mut best_seg = ordered[i];
+        let mut j = i + 1;
+        while j < m && matches!(ordered[j], CurveTag::Bezier(_, _, _)) {
+            // Never collapse a closed smooth loop below 3 segments.
+            if start_offset == 0 && out.len() + 1 + (m - 1 - j) < 3 {
+                break;
+            }
+            if let Some(merged) = try_merge_bezier_run(&ordered, run_start_pt, j, i, tolerance) {
+                best_end = j;
+                best_seg = merged;
+                j += 1;
+            } else {
+                break;
             }
         }
-        out.push(segments[i]);
-        i += 1;
+        out.push(best_seg);
+        i = best_end + 1;
     }
+
+    // Wrap-around merge for smooth closed loops (`start_offset == 0`): check last + first.
+    if start_offset == 0 && out.len() >= 4 {
+        if let (CurveTag::Bezier(_, _, _), CurveTag::Bezier(_, _, _)) = (out[out.len() - 1], out[0]) {
+            let pair = [out[out.len() - 1], out[0]];
+            let pair_start = segment_end(out[out.len() - 2]);
+            if let Some(merged) = try_merge_bezier_run(&pair, pair_start, 1, 0, tolerance) {
+                out[0] = merged;
+                out.pop();
+            }
+        }
+    }
+
     out
 }
 
@@ -983,7 +1176,7 @@ fn loop_contains_point(lp: &TracedLoop, point: DPoint) -> bool {
     for &seg in &lp.segments {
         let vertices: [DPoint; 2] = match seg {
             CurveTag::Corner(corner, end) => [corner, end],
-            CurveTag::Bezier(_, _, end) => [end, end],
+            CurveTag::Bezier(c1, c2, end) => [bezier(0.5, prev, c1, c2, end), end],
         };
         for curr in vertices {
             if (prev.y > point.y) != (curr.y > point.y)
@@ -1127,5 +1320,97 @@ mod tests {
         .unwrap();
         let min_x = snapped.nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
         assert!(min_x > 2.9 && min_x < 3.45, "expected subpixel snapped left edge, got {min_x}");
+    }
+
+    #[test]
+    fn subpixel_snap_handles_gentle_gradient_and_pins_image_borders() {
+        let w = 10usize;
+        let h = 10usize;
+        let mut lum = vec![255u8; w * h];
+        // Black square touching left image border (x=0..4) with a gentle gradient at x=4 (145) -> x=5 (175).
+        for y in 2..8 {
+            for x in 0..4 {
+                lum[y * w + x] = 0;
+            }
+            lum[y * w + 4] = 145;
+            lum[y * w + 5] = 175;
+        }
+        let threshold = 160u8;
+        let mask: Vec<bool> = lum.iter().map(|&v| v <= threshold).collect();
+        let snapped = trace_binary_potrace_guided(
+            w,
+            h,
+            &mask,
+            PotraceConfig { turdsize: 0, alphamax: 0.0, smooth_max_step: 0.0, opticurve: false, opttolerance: 0.0 },
+            Some(LumaEdgeGuide { width: w, height: h, lum: &lum, threshold }),
+        )
+        .unwrap();
+        let min_x = snapped.nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+        assert!(min_x.abs() < 1e-6, "border vertex at x=0 must stay pinned, got {min_x}");
+        let max_x = snapped.nodes.iter().map(|n| n.x).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x > 4.7 && max_x <= 5.48, "expected gentle-gradient snap near x=5.0, got {max_x}");
+    }
+
+    #[test]
+    fn optimize_curves_merges_smooth_circle_segments_with_wraparound() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut mask = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 + 0.5 - 32.0;
+                let dy = y as f64 + 0.5 - 32.0;
+                if dx * dx + dy * dy <= 22.0 * 22.0 {
+                    mask[y * w + x] = true;
+                }
+            }
+        }
+        let unopt = trace_binary_potrace(
+            w,
+            h,
+            &mask,
+            PotraceConfig { turdsize: 0, alphamax: 1.0, smooth_max_step: 0.0, opticurve: false, opttolerance: 0.0 },
+        )
+        .unwrap();
+        let opt = trace_binary_potrace(
+            w,
+            h,
+            &mask,
+            PotraceConfig { turdsize: 0, alphamax: 1.0, smooth_max_step: 0.0, opticurve: true, opttolerance: 0.25 },
+        )
+        .unwrap();
+        assert!(
+            opt.cubics.len() * 2 <= unopt.cubics.len(),
+            "expected multi-segment Bezier merge on circle: opt={} vs unopt={}",
+            opt.cubics.len(),
+            unopt.cubics.len()
+        );
+        assert!(opt.cubics.len() >= 4, "circle must retain >= 4 smooth cubics");
+    }
+
+    #[test]
+    fn smooth_max_step_preserves_5px_90deg_corner_above_4px_step() {
+        let w = 20usize;
+        let h = 20usize;
+        let mut mask = vec![false; w * h];
+        // L-shape with 5px arms (outer legs > 4px, inner step = 5px).
+        for y in 4..14 {
+            for x in 4..9 {
+                mask[y * w + x] = true;
+            }
+        }
+        for y in 9..14 {
+            for x in 9..14 {
+                mask[y * w + x] = true;
+            }
+        }
+        let geo = trace_binary_potrace(
+            w,
+            h,
+            &mask,
+            PotraceConfig { turdsize: 0, alphamax: 1.0, smooth_max_step: 4.0, opticurve: false, opttolerance: 0.0 },
+        )
+        .unwrap();
+        assert_eq!(geo.cubics.len(), 0, "all 90-degree corners with >=5px legs must stay crisp");
     }
 }

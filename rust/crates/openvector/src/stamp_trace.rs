@@ -188,6 +188,15 @@ pub fn prepare_mask_from_luma(
     source_lum: &[u8],
     options: StampTraceOptions,
 ) -> Result<Vec<bool>, String> {
+    prepare_luma_and_mask(width, height, source_lum, options).map(|(_, mask)| mask)
+}
+
+fn prepare_luma_and_mask(
+    width: usize,
+    height: usize,
+    source_lum: &[u8],
+    options: StampTraceOptions,
+) -> Result<(Option<Vec<u8>>, Vec<bool>), String> {
     if width == 0 || height == 0 || width.checked_mul(height) != Some(source_lum.len()) {
         return Err("Stamp preprocessing requires one luminance byte per pixel.".into());
     }
@@ -255,7 +264,7 @@ pub fn prepare_mask_from_luma(
         smooth_binary_mask(&mut black, width, height, options.contour_smoothing.min(3));
     }
 
-    Ok(black)
+    Ok((owned_lum, black))
 }
 
 /// Complete monochrome preparation pipeline used immediately before tracing.
@@ -281,13 +290,34 @@ pub fn prepare_mask_from_luma_with_regions(
     base: StampTraceOptions,
     regions: &[StampRegion],
 ) -> Result<Vec<bool>, String> {
-    let mut black = prepare_mask_from_luma(width, height, source_lum, base)?;
+    let (_, mask, _) = prepare_composite_with_regions(width, height, source_lum, base, regions, false)?;
+    Ok(mask)
+}
+
+fn prepare_composite_with_regions(
+    width: usize,
+    height: usize,
+    source_lum: &[u8],
+    base: StampTraceOptions,
+    regions: &[StampRegion],
+    collect_filtered_lums: bool,
+) -> Result<(Option<Vec<u8>>, Vec<bool>, Vec<Option<Vec<u8>>>), String> {
+    let (base_filtered_lum, mut black) = prepare_luma_and_mask(width, height, source_lum, base)?;
+    let mut region_lums: Vec<Option<Vec<u8>>> = if collect_filtered_lums {
+        Vec::with_capacity(regions.len())
+    } else {
+        Vec::new()
+    };
+
     for region in regions {
         let rx0 = region.x.min(width);
         let ry0 = region.y.min(height);
         let rx1 = region.x.saturating_add(region.width).min(width);
         let ry1 = region.y.saturating_add(region.height).min(height);
         if rx1 <= rx0 || ry1 <= ry0 {
+            if collect_filtered_lums {
+                region_lums.push(None);
+            }
             continue;
         }
         const PAD: usize = 36;
@@ -301,17 +331,30 @@ pub fn prepare_mask_from_luma_with_regions(
         for y in py0..py1 {
             crop.extend_from_slice(&source_lum[y * width + px0..y * width + px1]);
         }
-        let processed = prepare_mask_from_luma(pw, ph, &crop, region.options)?;
+        let (filtered_crop, processed) = prepare_luma_and_mask(pw, ph, &crop, region.options)?;
         let inner_x = rx0 - px0;
         let inner_y = ry0 - py0;
         let rw = rx1 - rx0;
-        for row in 0..(ry1 - ry0) {
+        let rh = ry1 - ry0;
+        for row in 0..rh {
             let src_start = (inner_y + row) * pw + inner_x;
             let dst_start = (ry0 + row) * width + rx0;
             black[dst_start..dst_start + rw].copy_from_slice(&processed[src_start..src_start + rw]);
         }
+        if collect_filtered_lums {
+            let extracted_lum = filtered_crop.map(|fc| {
+                let mut region_lum = Vec::with_capacity(rw * rh);
+                for row in 0..rh {
+                    let src_start = (inner_y + row) * pw + inner_x;
+                    region_lum.extend_from_slice(&fc[src_start..src_start + rw]);
+                }
+                region_lum
+            });
+            region_lums.push(extracted_lum);
+        }
     }
-    Ok(black)
+
+    Ok((if collect_filtered_lums { base_filtered_lum } else { None }, black, region_lums))
 }
 
 /// Composite base stamp preprocessing with independent local regions.
@@ -421,15 +464,20 @@ pub fn trace_luma_with_regions(
     base_vector: StampVectorOptions,
     regions: &[StampRegion],
 ) -> Result<(Vec<bool>, FittedGeometry), String> {
-    let composite_mask = prepare_mask_from_luma_with_regions(width, height, source_lum, base, regions)?;
+    let (base_filtered_lum, composite_mask, region_lums) =
+        prepare_composite_with_regions(width, height, source_lum, base, regions, true)?;
+
+    let guide_lum = base_filtered_lum.as_deref().unwrap_or(source_lum);
     let geometry = trace_mask_with_regions(
         width,
         height,
+        guide_lum,
         source_lum,
         base,
         &composite_mask,
         base_vector,
         regions,
+        &region_lums,
     )?;
     Ok((composite_mask, geometry))
 }
@@ -445,24 +493,33 @@ fn can_subpixel_snap(trace_opts: StampTraceOptions, vec_opts: StampVectorOptions
 fn trace_mask_with_regions(
     width: usize,
     height: usize,
-    source_lum: &[u8],
+    base_guide_lum: &[u8],
+    raw_source_lum: &[u8],
     base: StampTraceOptions,
     composite_mask: &[bool],
     base_vector: StampVectorOptions,
     regions: &[StampRegion],
+    region_filtered_lums: &[Option<Vec<u8>>],
 ) -> Result<FittedGeometry, String> {
-    let base_guide = can_subpixel_snap(base, base_vector).then_some(LumaEdgeGuide {
+    let base_snap = can_subpixel_snap(base, base_vector);
+    let base_guide = base_snap.then_some(LumaEdgeGuide {
         width,
         height,
-        lum: source_lum,
+        lum: base_guide_lum,
         threshold: base.threshold,
     });
 
-    let custom_regions: Vec<&StampRegion> = regions
+    let custom_regions: Vec<(usize, &StampRegion)> = regions
         .iter()
-        .filter(|r| {
+        .enumerate()
+        .filter(|(_, r)| {
             let rx1 = r.x.saturating_add(r.width).min(width);
             let ry1 = r.y.saturating_add(r.height).min(height);
+            let region_vec_snap = r.subpixel_snap.unwrap_or(base_vector.subpixel_snap);
+            let region_snap = can_subpixel_snap(
+                r.options,
+                StampVectorOptions { subpixel_snap: region_vec_snap, ..base_vector },
+            );
             rx1 > r.x.min(width)
                 && ry1 > r.y.min(height)
                 && (r.alphamax.is_some()
@@ -473,7 +530,11 @@ fn trace_mask_with_regions(
                     || r.curve_complexity.is_some()
                     || r.detect_corners.is_some()
                     || r.options.threshold != base.threshold
-                    || r.options.uniform_stroke_width != 0)
+                    || r.options.contrast != base.contrast
+                    || r.options.denoise != base.denoise
+                    || r.options.sharpness != base.sharpness
+                    || r.options.uniform_stroke_width != 0
+                    || region_snap != base_snap)
         })
         .collect();
 
@@ -488,7 +549,7 @@ fn trace_mask_with_regions(
     }
 
     let mut base_mask = composite_mask.to_vec();
-    for r in &custom_regions {
+    for &(_, r) in &custom_regions {
         let rx0 = r.x.min(width);
         let ry0 = r.y.min(height);
         let rx1 = r.x.saturating_add(r.width).min(width);
@@ -511,7 +572,7 @@ fn trace_mask_with_regions(
     }
 
     const PAD: usize = 2;
-    for r in custom_regions {
+    for &(reg_idx, r) in &custom_regions {
         let rx0 = r.x.min(width);
         let ry0 = r.y.min(height);
         let rx1 = r.x.saturating_add(r.width).min(width);
@@ -523,11 +584,14 @@ fn trace_mask_with_regions(
         let mut canvas = vec![false; cw * ch];
         let mut crop_lum = vec![255u8; cw * ch];
         let mut has_ink = false;
+        let filtered_slice = region_filtered_lums.get(reg_idx).and_then(|v| v.as_deref());
         for row in 0..rh {
             for col in 0..rw {
                 let src_idx = (ry0 + row) * width + (rx0 + col);
                 let dst_idx = (row + PAD) * cw + (col + PAD);
-                crop_lum[dst_idx] = source_lum[src_idx];
+                crop_lum[dst_idx] = filtered_slice
+                    .map(|fl| fl[row * rw + col])
+                    .unwrap_or(raw_source_lum[src_idx]);
                 if composite_mask[src_idx] {
                     has_ink = true;
                     canvas[dst_idx] = true;
@@ -858,15 +922,23 @@ fn apply_sharpen(lum: &mut Vec<u8>, width: usize, height: usize, strength: i32) 
 fn adaptive_threshold_mask(lum: &[u8], width: usize, height: usize, options: StampTraceOptions) -> Vec<bool> {
     let stride = width + 1;
     let mut integral = vec![0u64; stride * (height + 1)];
+    let mut integral_sq = vec![0u64; stride * (height + 1)];
     for y in 0..height {
         let mut row_sum = 0u64;
+        let mut row_sq = 0u64;
         for x in 0..width {
-            row_sum += lum[y * width + x] as u64;
-            integral[(y + 1) * stride + (x + 1)] = integral[y * stride + (x + 1)] + row_sum;
+            let v = lum[y * width + x] as u64;
+            row_sum += v;
+            row_sq += v * v;
+            let dst = (y + 1) * stride + (x + 1);
+            let up = y * stride + (x + 1);
+            integral[dst] = integral[up] + row_sum;
+            integral_sq[dst] = integral_sq[up] + row_sq;
         }
     }
     let radius = (options.adaptive_block_size.clamp(5, 151) / 2).max(1);
     let threshold_shift = (options.threshold as i32 - 128) / 2;
+    let solid_dark_floor = (options.threshold / 2).min(64);
     let mut mask = vec![false; width * height];
     for y in 0..height {
         let y0 = y.saturating_sub(radius);
@@ -877,10 +949,19 @@ fn adaptive_threshold_mask(lum: &[u8], width: usize, height: usize, options: Sta
             let sum = integral[y1 * stride + x1] + integral[y0 * stride + x0]
                 - integral[y0 * stride + x1]
                 - integral[y1 * stride + x0];
-            let count = ((x1 - x0) * (y1 - y0)) as u64;
-            let mean = (sum / count) as i32;
-            let cutoff = (mean - options.adaptive_bias + threshold_shift).clamp(0, 255) as u8;
-            mask[y * width + x] = lum[y * width + x] <= cutoff;
+            let sum_sq = integral_sq[y1 * stride + x1] + integral_sq[y0 * stride + x0]
+                - integral_sq[y0 * stride + x1]
+                - integral_sq[y1 * stride + x0];
+            let count = ((x1 - x0) * (y1 - y0)) as f64;
+            let mean = sum as f64 / count;
+            let var = (sum_sq as f64 / count - mean * mean).max(0.0);
+            let std = var.sqrt();
+            // Suppress flat paper ripples while preserving filled interiors of thick dark stamp ink.
+            let flat_guard = if std < 12.0 { ((12.0 - std) * 0.45).round() as i32 } else { 0 };
+            let cutoff = (mean.round() as i32 - options.adaptive_bias + threshold_shift - flat_guard).clamp(0, 255) as u8;
+            let lum_val = lum[y * width + x];
+            let solid_dark = std < 12.0 && lum_val <= solid_dark_floor && mean <= options.threshold as f64;
+            mask[y * width + x] = solid_dark || lum_val <= cutoff;
         }
     }
     mask
@@ -1100,13 +1181,63 @@ fn equalize_stroke_width(mask: &mut [bool], width: usize, height: usize, target_
         }
     }
 
+    // Prune redundant 2px staircase L-elbows after Zhang-Suen so diagonal skeletons stay 1px thin.
+    let mut pruned = skel.clone();
+    for y in 1..bh - 1 {
+        let r_up = (y - 1) * bw;
+        let r_cur = y * bw;
+        let r_dn = (y + 1) * bw;
+        for x in 1..bw - 1 {
+            if !pruned[r_cur + x] {
+                continue;
+            }
+            let n = pruned[r_up + x];
+            let ne = pruned[r_up + x + 1];
+            let e = pruned[r_cur + x + 1];
+            let se = pruned[r_dn + x + 1];
+            let s = pruned[r_dn + x];
+            let sw = pruned[r_dn + x - 1];
+            let w = pruned[r_cur + x - 1];
+            let nw = pruned[r_up + x - 1];
+            let count_8 = n as u8 + ne as u8 + e as u8 + se as u8 + s as u8 + sw as u8 + w as u8 + nw as u8;
+            let is_elbow = (n && e && !s && !w && !sw)
+                || (e && s && !w && !n && !nw)
+                || (s && w && !n && !e && !ne)
+                || (w && n && !e && !s && !se);
+            if is_elbow && count_8 <= 3 {
+                let (_, _, comps) = eight_neighbor_stats(&pruned, bw, x, y, true);
+                if comps == 1 {
+                    pruned[r_cur + x] = false;
+                }
+            }
+        }
+    }
+    skel = pruned;
+
     let radius = if target_width > 0 {
         ((target_width.clamp(1, 32) as f64) - 1.0) * 0.5
     } else if let Some(ref d2) = bg_dist_sq {
         let mut radii: Vec<f64> = skel
             .iter()
             .enumerate()
-            .filter_map(|(i, &s)| s.then(|| (d2[i].sqrt() - 1.0).max(0.0)))
+            .filter_map(|(i, &s)| {
+                if !s {
+                    return None;
+                }
+                let raw = (d2[i].sqrt() - 1.0).max(0.0);
+                if raw == 0.0 {
+                    let x = i % bw;
+                    let y = i / bw;
+                    if x > 0 && x + 1 < bw && y > 0 && y + 1 < bh {
+                        let has_horiz = d2[i - 1] > 0.0 || d2[i + 1] > 0.0;
+                        let has_vert = d2[i - bw] > 0.0 || d2[i + bw] > 0.0;
+                        if has_horiz && has_vert {
+                            return Some(0.5);
+                        }
+                    }
+                }
+                Some(raw)
+            })
             .collect();
         if radii.is_empty() {
             return;
@@ -1116,6 +1247,36 @@ fn equalize_stroke_width(mask: &mut [bool], width: usize, height: usize, target_
     } else {
         return;
     };
+
+    // Exact 2x2 brush when target width is 2px (symmetric circular EDT cannot represent width 2 on integer grid).
+    if target_width == 2 || (target_width < 0 && (0.25..0.75).contains(&radius)) {
+        for y in by0..by1 {
+            mask[y * width + bx0..y * width + bx1].fill(false);
+        }
+        for sy in 1..bh - 1 {
+            let src_row = sy * bw;
+            for sx in 1..bw - 1 {
+                if !skel[src_row + sx] {
+                    continue;
+                }
+                let ox = bx0 + sx - 1;
+                let oy = by0 + sy - 1;
+                for dy in 0..=1 {
+                    let py = oy + dy;
+                    if py >= by1 {
+                        continue;
+                    }
+                    for dx in 0..=1 {
+                        let px = ox + dx;
+                        if px < bx1 {
+                            mask[py * width + px] = true;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     let rad_sq = radius * radius + 0.18;
     let skel_dist = squared_distance_to_features(&skel, bw, bh, true);
@@ -1129,37 +1290,90 @@ fn equalize_stroke_width(mask: &mut [bool], width: usize, height: usize, target_
     }
 }
 
+fn eight_neighbor_stats(mask: &[bool], width: usize, x: usize, y: usize, target: bool) -> (u8, u8, u8) {
+    const OFFSETS: [(i32, i32); 8] = [
+        (-1, -1), (0, -1), (1, -1), (1, 0),
+        (1, 1), (0, 1), (-1, 1), (-1, 0),
+    ];
+    let mut coords = [(0i32, 0i32); 8];
+    let mut same_8 = 0u8;
+    let mut same_4 = 0u8;
+    for (idx, &(dx, dy)) in OFFSETS.iter().enumerate() {
+        let nx = (x as i32 + dx) as usize;
+        let ny = (y as i32 + dy) as usize;
+        if mask[ny * width + nx] == target {
+            coords[same_8 as usize] = (dx, dy);
+            same_8 += 1;
+            if idx % 2 == 1 {
+                same_4 += 1;
+            }
+        }
+    }
+    if same_8 <= 1 {
+        return (same_8, same_4, same_8);
+    }
+    let n = same_8 as usize;
+    let mut seen = [false; 8];
+    let mut stack = [0usize; 8];
+    let mut components = 0u8;
+    for start in 0..n {
+        if seen[start] {
+            continue;
+        }
+        components += 1;
+        seen[start] = true;
+        let mut sp = 1usize;
+        stack[0] = start;
+        while sp > 0 {
+            sp -= 1;
+            let cur = stack[sp];
+            let (cx, cy) = coords[cur];
+            for next in 0..n {
+                if !seen[next] {
+                    let (nx, ny) = coords[next];
+                    if (cx - nx).abs() <= 1 && (cy - ny).abs() <= 1 {
+                        seen[next] = true;
+                        stack[sp] = next;
+                        sp += 1;
+                    }
+                }
+            }
+        }
+    }
+    (same_8, same_4, components)
+}
+
 fn smooth_binary_mask(mask: &mut Vec<bool>, width: usize, height: usize, passes: u8) {
     if width < 3 || height < 3 {
         return;
     }
-    let mut next = mask.clone();
     for _ in 0..passes {
-        next.copy_from_slice(mask);
-        for y in 1..height - 1 {
-            for x in 1..width - 1 {
-                let idx = y * width + x;
-                let current = mask[idx];
-                let mut same_neighbors = 0u8;
-                for dy in -1i32..=1 {
-                    for dx in -1i32..=1 {
-                        if dx == 0 && dy == 0 {
-                            continue;
-                        }
-                        let ny = (y as i32 + dy) as usize;
-                        let nx = (x as i32 + dx) as usize;
-                        if mask[ny * width + nx] == current {
-                            same_neighbors += 1;
-                        }
+        // Checkerboard half-passes preserve thin-stroke topology when smoothing adjacent staircases.
+        for parity in 0..2 {
+            for y in 1..height - 1 {
+                for x in 1..width - 1 {
+                    if (x + y) % 2 != parity {
+                        continue;
                     }
-                }
-                // Flip isolated staircase tips (>=6 disagreeing 8-neighbors) while keeping 1px strokes intact.
-                if same_neighbors <= 2 {
-                    next[idx] = !current;
+                    let idx = y * width + x;
+                    let current = mask[idx];
+                    let (same_8, same_4, components) = eight_neighbor_stats(mask, width, x, y, current);
+                    let flip = if same_8 == 0 {
+                        true
+                    } else if current {
+                        // Smooth 1px staircase teeth while keeping 1px line endpoints (same_8==1),
+                        // thin bridges (components>=2), and thick 90-degree corners (same_8>=3) intact.
+                        same_8 == 2 && components == 1
+                    } else {
+                        // Fill 1px staircase notches and pinholes without bridging 1px gaps (components>=2).
+                        same_8 <= 2 && same_4 <= 1 && components == 1
+                    };
+                    if flip {
+                        mask[idx] = !current;
+                    }
                 }
             }
         }
-        std::mem::swap(mask, &mut next);
     }
 }
 
@@ -1172,7 +1386,7 @@ fn remove_small_components(
 ) {
     let mut visited = vec![false; mask.len()];
     let mut queue = Vec::new();
-    let mut components: Vec<(Vec<usize>, [usize; 4])> = Vec::new();
+    let mut components: Vec<Vec<usize>> = Vec::new();
 
     for start in 0..mask.len() {
         if !mask[start] || visited[start] {
@@ -1182,10 +1396,6 @@ fn remove_small_components(
         let mut component = Vec::new();
         queue.push(start);
         visited[start] = true;
-        let mut min_x = width;
-        let mut min_y = height;
-        let mut max_x = 0usize;
-        let mut max_y = 0usize;
 
         let mut cursor = 0;
         while cursor < queue.len() {
@@ -1194,10 +1404,6 @@ fn remove_small_components(
             component.push(index);
             let x = index % width;
             let y = index / width;
-            min_x = min_x.min(x);
-            min_y = min_y.min(y);
-            max_x = max_x.max(x);
-            max_y = max_y.max(y);
             let y0 = y.saturating_sub(1);
             let y1 = (y + 1).min(height - 1);
             let x0 = x.saturating_sub(1);
@@ -1212,32 +1418,50 @@ fn remove_small_components(
                 }
             }
         }
-        components.push((component, [min_x, min_y, max_x, max_y]));
+        components.push(component);
     }
 
-    let large_boxes: Vec<[usize; 4]> = if preserve_small_details {
-        components
-            .iter()
-            .filter(|(c, _)| c.len() >= minimum)
-            .map(|(_, bbox)| *bbox)
-            .collect()
-    } else {
-        Vec::new()
-    };
+    if !preserve_small_details {
+        for component in components {
+            if component.len() < minimum {
+                for index in component {
+                    mask[index] = false;
+                }
+            }
+        }
+        return;
+    }
 
-    const DETAIL_PROXIMITY_PX: usize = 8;
-    for (component, bbox) in components {
+    let mut kept_mask = vec![false; mask.len()];
+    let mut has_kept = false;
+    let mut has_small_candidate = false;
+    for component in &components {
+        if component.len() >= minimum {
+            has_kept = true;
+            for &index in component {
+                kept_mask[index] = true;
+            }
+        } else if component.len() >= 2 {
+            has_small_candidate = true;
+        }
+    }
+
+    const DETAIL_PROXIMITY_PX: f64 = 8.0;
+    let dist_sq = if has_kept && has_small_candidate {
+        Some(squared_distance_to_features(&kept_mask, width, height, true))
+    } else {
+        None
+    };
+    let max_dist_sq = DETAIL_PROXIMITY_PX * DETAIL_PROXIMITY_PX + 0.01;
+
+    for component in components {
         if component.len() >= minimum {
             continue;
         }
-        let keep = preserve_small_details
-            && component.len() >= 2
-            && large_boxes.iter().any(|lb| {
-                bbox[0] <= lb[2] + DETAIL_PROXIMITY_PX
-                    && bbox[2] + DETAIL_PROXIMITY_PX >= lb[0]
-                    && bbox[1] <= lb[3] + DETAIL_PROXIMITY_PX
-                    && bbox[3] + DETAIL_PROXIMITY_PX >= lb[1]
-            });
+        let keep = component.len() >= 2
+            && dist_sq
+                .as_ref()
+                .is_some_and(|d2| component.iter().any(|&idx| d2[idx] <= max_dist_sq));
         if !keep {
             for index in component {
                 mask[index] = false;
@@ -1549,5 +1773,156 @@ mod tests {
         let right_width: usize = (24..w).filter(|&x| res.bgra[(12 * w + x) * 4] == 0).count();
         assert!((3..=5).contains(&left_width), "expected left bar ~4px, got {left_width}");
         assert!((3..=5).contains(&right_width), "expected right bar ~4px, got {right_width}");
+    }
+
+    #[test]
+    fn adaptive_threshold_keeps_thick_solid_ink_without_hollowing() {
+        let w = 40usize;
+        let h = 40usize;
+        let mut raw = vec![245u8; w * h];
+        // Solid 20x20 dark emblem wider than adaptive_block_size (9).
+        for y in 10..30 {
+            for x in 10..30 {
+                raw[y * w + x] = 20;
+            }
+        }
+        let res = prepare_stamp_bgra(
+            w,
+            h,
+            &pixels(&raw),
+            StampTraceOptions {
+                threshold: 115,
+                adaptive_threshold: true,
+                adaptive_block_size: 9,
+                adaptive_bias: 10,
+                ..StampTraceOptions::default()
+            },
+        )
+        .unwrap();
+        // Center of thick emblem must remain solid black, outer paper must stay white.
+        assert_eq!(res.bgra[(20 * w + 20) * 4], 0);
+        assert_eq!(res.bgra[(2 * w + 2) * 4], 255);
+    }
+
+    #[test]
+    fn preserve_small_details_drops_far_dust_inside_enclosing_ring() {
+        let w = 40usize;
+        let h = 40usize;
+        let mut raw = vec![255u8; w * h];
+        // Large enclosing stamp frame around x=2..38, y=2..38
+        for x in 2..38 {
+            raw[2 * w + x] = 0;
+            raw[37 * w + x] = 0;
+        }
+        for y in 2..38 {
+            raw[y * w + 2] = 0;
+            raw[y * w + 37] = 0;
+        }
+        // 2x2 dot right next to the left border (x=5..7, y=10..12, dist=3px <= 8px)
+        for y in 10..12 {
+            for x in 5..7 {
+                raw[y * w + x] = 0;
+            }
+        }
+        // 2x2 dust speck in the empty center (x=19..21, y=19..21, dist=17px > 8px)
+        for y in 19..21 {
+            for x in 19..21 {
+                raw[y * w + x] = 0;
+            }
+        }
+        let res = prepare_stamp_bgra(
+            w,
+            h,
+            &pixels(&raw),
+            StampTraceOptions {
+                minimum_component_pixels: 10,
+                preserve_small_details: true,
+                ..StampTraceOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.bgra[(10 * w + 5) * 4], 0, "nearby detail should be kept");
+        assert_eq!(res.bgra[(19 * w + 19) * 4], 255, "far dust inside ring must be removed");
+    }
+
+    #[test]
+    fn contour_smoothing_preserves_1px_stroke_ends_and_thick_corners() {
+        let w = 16usize;
+        let h = 16usize;
+        let mut raw = vec![255u8; w * h];
+        // 1px horizontal stroke x=2..10, y=3
+        for x in 2..10 {
+            raw[3 * w + x] = 0;
+        }
+        // Thick 5x5 square x=5..10, y=8..13
+        for y in 8..13 {
+            for x in 5..10 {
+                raw[y * w + x] = 0;
+            }
+        }
+        let res = prepare_stamp_bgra(
+            w,
+            h,
+            &pixels(&raw),
+            StampTraceOptions {
+                contour_smoothing: 2,
+                ..StampTraceOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.bgra[(3 * w + 2) * 4], 0, "1px stroke left endpoint must remain");
+        assert_eq!(res.bgra[(3 * w + 9) * 4], 0, "1px stroke right endpoint must remain");
+        assert_eq!(res.bgra[(8 * w + 5) * 4], 0, "thick 90-degree corner must remain");
+    }
+
+    #[test]
+    fn uniform_stroke_width_2px_does_not_collapse_to_1px() {
+        let w = 24usize;
+        let h = 20usize;
+        let mut raw = vec![255u8; w * h];
+        for y in 3..17 {
+            for x in 9..15 {
+                raw[y * w + x] = 0;
+            }
+        }
+        let res = prepare_stamp_bgra(
+            w,
+            h,
+            &pixels(&raw),
+            StampTraceOptions {
+                uniform_stroke_width: 2,
+                ..StampTraceOptions::default()
+            },
+        )
+        .unwrap();
+        let row_width: usize = (0..w).filter(|&x| res.bgra[(10 * w + x) * 4] == 0).count();
+        assert_eq!(row_width, 2, "expected 2px uniform stroke, got {row_width}");
+    }
+
+    #[test]
+    fn subpixel_snap_respects_filtered_luminance_when_contrast_is_applied() {
+        let w = 12usize;
+        let h = 12usize;
+        let mut lum = vec![255u8; w * h];
+        for y in 3..9 {
+            for x in 3..9 {
+                lum[y * w + x] = if x == 3 || x == 8 || y == 3 || y == 8 { 140 } else { 0 };
+            }
+        }
+        let (mask, geometry) = trace_luma_with_regions(
+            w,
+            h,
+            &lum,
+            StampTraceOptions {
+                threshold: 160,
+                contrast: 40,
+                ..StampTraceOptions::default()
+            },
+            StampVectorOptions::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(mask.iter().any(|&v| v));
+        assert!(!geometry.regions.is_empty());
     }
 }
