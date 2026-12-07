@@ -22,7 +22,7 @@ Automatically convert a PNG, BMP, JPEG, GIF or TIFF image to vector paths.
       --recent-index <n>  Replay visible recent entry n (zero-based) instead of
                         automatic mode. Needs --recent-file; not with --profile.
   -f, --force           Replace an existing output file.
-      --stamp           Enable monochrome stamp preparation mode (SVG or transparent PNG).
+      --stamp           Enable monochrome stamp preparation mode (SVG, PDF or transparent PNG).
       --stamp-threshold <0..255>   Brightness threshold (default: 128).
       --stamp-min-pixels <n>       Remove speckles smaller than n pixels.
       --stamp-preserve-details     Keep small details near larger strokes.

@@ -18,6 +18,115 @@ pub fn export_pdf(input: &VectorOutputInput<'_>) -> Result<Vec<u8>, VectorOutput
     serialize_pdf(input, &mut output)?;
     Ok(output.0)
 }
+
+/// Export a monochrome stamp as pure black vector PDF paths (even-odd `f*`, transparent background).
+pub fn export_stamp_pdf(input: &VectorOutputInput<'_>) -> Result<Vec<u8>, VectorOutputError> {
+    struct Collector(Vec<u8>);
+    impl TextOutput for Collector {
+        fn write(&mut self, text: &str, _: bool) -> Result<(), VectorOutputError> {
+            for character in text.chars() {
+                if character == '\n' { self.0.push(b'\r'); }
+                self.0.push(character as u8);
+            }
+            Ok(())
+        }
+    }
+    let mut output = Collector(Vec::new());
+    serialize_stamp_pdf(input, &mut output)?;
+    Ok(output.0)
+}
+
+pub fn serialize_stamp_pdf(input: &VectorOutputInput<'_>, output: &mut dyn TextOutput) -> Result<(), VectorOutputError> {
+    let mut stamp_input = *input;
+    stamp_input.layout = crate::export_options::Layout::Cutouts;
+    stamp_input.thin_stroke = false;
+    let options = read_vector_output(&stamp_input, "Stamp PDF")?;
+    let mut writer = PdfWriter {
+        output,
+        formatter: ScaledOutputFormatter::new(&options),
+        position: 0,
+        offsets: [0; 9],
+        used_alpha: [false; 256],
+        alpha: 255,
+        grouped: false,
+        thin: false,
+    };
+    writer.write("%PDF-1.4\n%\u{c7}\u{ec}\u{8f}\u{a2}\n")?;
+    writer.object(5)?;
+    writer.write("<</Length 6 0 R>>\nstream\n")?;
+    let content_start = writer.position;
+    let has_black = stamp_input.geometry.regions.iter().any(|r| {
+        r.bgra[3] > 10 && r.bgra[0] < 128 && r.bgra[1] < 128 && r.bgra[2] < 128
+    });
+    if has_black {
+        writer.write("0 0 0 RG\n0 0 0 rg\n")?;
+        let mut stamp_writer = StampPdfWriter { writer: &mut writer };
+        walk_vector_output(stamp_input.geometry, &options, &mut stamp_writer)?;
+    }
+    let content_length = writer.position - content_start + 1;
+    writer.write("\nendstream\nendobj\n")?;
+    writer.object(6)?;
+    writer.write(&format!("{content_length}\nendobj\n"))?;
+    writer.object(4)?;
+    writer.write(&format!(
+        "<</Type/Page/MediaBox [0 0 {} {}]\n/Parent 3 0 R\n/Resources<</ProcSet[/PDF]>>\n/Contents 5 0 R\n>>\nendobj\n",
+        options.width, options.height
+    ))?;
+    writer.object(3)?;
+    writer.write("<< /Type /Pages /Kids [\n4 0 R\n] /Count 1\n>>\nendobj\n")?;
+    writer.object(1)?;
+    writer.write("<</Type /Catalog /Pages 3 0 R\n>>\nendobj\n")?;
+    writer.object(2)?;
+    writer.write("<</Producer(StampVector)\n>>endobj\n")?;
+    let xref = writer.position;
+    writer.write("xref\n0 7\n0000000000 65535 f\n")?;
+    for number in 1..7 {
+        writer.write(&format!("{:010} 00000 n\n", writer.offsets[number]))?;
+    }
+    writer.write(&format!("trailer\n<< /Size 7 /Root 1 0 R /Info 2 0 R\n>>\nstartxref\n{xref}\n%%EOF\n"))
+}
+
+struct StampPdfWriter<'a, 'b> {
+    writer: &'a mut PdfWriter<'b>,
+}
+
+impl VectorWriter for StampPdfWriter<'_, '_> {
+    type Error = VectorOutputError;
+    fn accept_color(&mut self, color: &[u8; 4]) -> bool {
+        color[3] > 10 && color[0] < 128 && color[1] < 128 && color[2] < 128
+    }
+    fn begin_shape(&mut self, _: &[u8; 4], _: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+    fn end_shape(&mut self, _: &[u8; 4], _: bool) -> Result<(), Self::Error> {
+        self.writer.write("h\nf*\n")
+    }
+    fn line(&mut self, start: &FitNode, end: &FitNode, kind: u8) -> Result<(), Self::Error> {
+        if kind == 2 {
+            self.writer.write("h\n")?;
+        }
+        if kind != 0 {
+            let point = self.writer.formatter.point(start.x, start.y);
+            self.writer.write(&format!("{point} m\n"))?;
+        }
+        let point = self.writer.formatter.point(end.x, end.y);
+        self.writer.write(&format!("{point} l\n"))
+    }
+    fn cubic(&mut self, curve: &[f64; 8], kind: u8, _: bool) -> Result<(), Self::Error> {
+        if kind == 2 {
+            self.writer.write("h\n")?;
+        }
+        if kind != 0 {
+            let point = self.writer.formatter.point(curve[0], curve[1]);
+            self.writer.write(&format!("{point} m\n"))?;
+        }
+        for index in [2, 4, 6] {
+            let point = self.writer.formatter.point(curve[index], curve[index + 1]);
+            self.writer.write(&format!("{point} "))?;
+        }
+        self.writer.write("c\n")
+    }
+}
 pub fn serialize_pdf(input: &VectorOutputInput<'_>, output: &mut dyn TextOutput) -> Result<(), VectorOutputError> {
     let options = read_vector_output(input, "PDF")?;
     let mut writer = PdfWriter { output, formatter: ScaledOutputFormatter::new(&options), position: 0,
@@ -77,5 +186,34 @@ impl VectorWriter for PdfWriter<'_> {
         if kind != 0 { let point = self.formatter.point(curve[0], curve[1]); self.write(&format!("{point} m\n"))?; }
         for index in [2, 4, 6] { let point = self.formatter.point(curve[index], curve[index + 1]); self.write(&format!("{point} "))?; }
         self.write("c\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::potrace::{trace_binary_potrace, PotraceConfig};
+
+    #[test]
+    fn export_stamp_pdf_emits_evenodd_black_paths_without_white_fill() {
+        let w = 24usize;
+        let h = 24usize;
+        let mut mask = vec![false; w * h];
+        for y in 4..20 {
+            for x in 4..20 {
+                if !(8..16).contains(&x) || !(8..16).contains(&y) {
+                    mask[y * w + x] = true;
+                }
+            }
+        }
+        let geometry = trace_binary_potrace(w, h, &mask, PotraceConfig::default()).unwrap();
+        let bytes = export_stamp_pdf(&VectorOutputInput::new(&geometry, w as i64, h as i64)).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("%PDF-1.4"));
+        assert!(text.contains("/Producer(StampVector)"));
+        assert!(text.contains("0 0 0 rg"));
+        assert!(text.contains("f*"));
+        assert!(!text.contains("1 1 1 rg"), "stamp PDF must keep holes transparent without white fill");
+        assert!(text.contains("%%EOF"));
     }
 }

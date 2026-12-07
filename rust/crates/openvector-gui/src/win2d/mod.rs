@@ -9,6 +9,7 @@ use std::{
 };
 use openvector::{
     contour_fitting::FittedGeometry,
+    pdf::export_stamp_pdf,
     pdf_input::PdfInfo,
     stamp_trace::{
         export_stamp_transparent_png, StampRegion, StampTraceOptions, StampVectorOptions,
@@ -128,13 +129,12 @@ enum SliderKey {
     SmoothStep,
     Opttolerance,
     Thickness,
-    UniformStroke,
     OverlayOpacity,
 }
 
 impl SliderKey {
     fn is_raster_only(self) -> bool {
-        matches!(self, Self::Threshold | Self::MinPixels | Self::Thickness | Self::UniformStroke)
+        matches!(self, Self::Threshold | Self::MinPixels | Self::Thickness)
     }
 }
 
@@ -159,7 +159,9 @@ enum HitAction {
     Open,
     Paste,
     SaveSvg,
+    SavePdf,
     SavePng,
+    CheckUpdates,
     About,
     Compare(CompareMode),
     ToggleOverlayEnabled,
@@ -394,11 +396,6 @@ impl AppState {
             SliderKey::SmoothStep => smooth_step.round() as i32,
             SliderKey::Opttolerance => (opttol * 100.0).round() as i32,
             SliderKey::Thickness => opts.thickness_pixels,
-            SliderKey::UniformStroke => match opts.uniform_stroke_width {
-                ..=-1 => 1,
-                0 => 0,
-                n => n.clamp(2, 24),
-            },
             SliderKey::OverlayOpacity => (self.overlay_opacity * 100.0).round() as i32,
         }
     }
@@ -408,11 +405,6 @@ impl AppState {
             self.overlay_opacity = (val.clamp(0, 100) as f32) / 100.0;
             return;
         }
-        let decode_uniform = |v: i32| match v.clamp(0, 24) {
-            0 => 0,
-            1 => -1,
-            n => n,
-        };
         if let Some(id) = self.selected_region {
             if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
                 match key {
@@ -422,7 +414,6 @@ impl AppState {
                     SliderKey::SmoothStep => r.smooth_max_step = Some(val.clamp(0, 16) as f64),
                     SliderKey::Opttolerance => r.opttolerance = Some((val.clamp(0, 100) as f64) / 100.0),
                     SliderKey::Thickness => r.options.thickness_pixels = val.clamp(-16, 16),
-                    SliderKey::UniformStroke => r.options.uniform_stroke_width = decode_uniform(val),
                     SliderKey::OverlayOpacity => {}
                 }
                 return;
@@ -435,7 +426,6 @@ impl AppState {
             SliderKey::SmoothStep => self.vector_options.smooth_max_step = val.clamp(0, 16) as f64,
             SliderKey::Opttolerance => self.vector_options.opttolerance = (val.clamp(0, 100) as f64) / 100.0,
             SliderKey::Thickness => self.options.thickness_pixels = val.clamp(-16, 16),
-            SliderKey::UniformStroke => self.options.uniform_stroke_width = decode_uniform(val),
             SliderKey::OverlayOpacity => {}
         }
     }
@@ -574,6 +564,51 @@ impl AppState {
             Ok(()) => {
                 self.status_error = false;
                 self.status = format!("SVG сохранён: {}", out_path.file_name().unwrap_or_default().to_string_lossy());
+                reveal_in_explorer(&out_path);
+            }
+            Err(err) => {
+                self.status_error = true;
+                self.status = err;
+            }
+        }
+        self.invalidate();
+    }
+
+    fn save_pdf_dialog(&mut self) {
+        let Some(geo) = &self.geometry else {
+            self.status_error = true;
+            self.status = "Сначала дождитесь завершения трассировки.".into();
+            self.invalidate();
+            return;
+        };
+        let Some(src) = &self.source else {
+            return;
+        };
+        let stem = src
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("stamp");
+        let default_name = format!("{stem}_stamp.pdf");
+        let Some(out_path) = save_file_dialog(
+            self.hwnd,
+            "Сохранить PDF — StampVector",
+            "Векторный PDF (*.pdf)\0*.pdf\0\0",
+            "pdf",
+            &default_name,
+        ) else {
+            return;
+        };
+        let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
+        match export_stamp_pdf(&input)
+            .map_err(|e| e.to_string())
+            .and_then(|pdf| {
+                std::fs::write(&out_path, pdf).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
+            }) {
+            Ok(()) => {
+                self.status_error = false;
+                self.status = format!("PDF сохранён: {}", out_path.file_name().unwrap_or_default().to_string_lossy());
+                reveal_in_explorer(&out_path);
             }
             Err(err) => {
                 self.status_error = true;
@@ -627,6 +662,7 @@ impl AppState {
             Ok(()) => {
                 self.status_error = false;
                 self.status = format!("PNG сохранён: {}", out_path.file_name().unwrap_or_default().to_string_lossy());
+                reveal_in_explorer(&out_path);
             }
             Err(err) => {
                 self.status_error = true;
@@ -740,6 +776,12 @@ impl AppState {
                         self.status = format!("Предпросмотр · {elapsed_ms} мс");
                     }
                 }
+                WorkerEvent::UpdateChecked(res) => {
+                    self.status_error = false;
+                    self.status = "Готово".into();
+                    self.invalidate();
+                    show_update_result(self.hwnd, res);
+                }
                 WorkerEvent::Error(err) => {
                     self.busy = false;
                     self.status_error = true;
@@ -773,7 +815,13 @@ impl AppState {
             HitAction::Open => self.open_dialog(),
             HitAction::Paste => self.paste_from_clipboard(),
             HitAction::SaveSvg => self.save_svg_dialog(),
+            HitAction::SavePdf => self.save_pdf_dialog(),
             HitAction::SavePng => self.save_png_dialog(),
+            HitAction::CheckUpdates => {
+                self.status_error = false;
+                self.status = "Проверка обновлений на GitHub…".into();
+                self.worker.submit_load(WorkerCommand::CheckUpdates);
+            }
             HitAction::About => show_about_dialog(self.hwnd),
             HitAction::Compare(mode) => {
                 self.compare_mode = mode;
@@ -1007,8 +1055,16 @@ impl AppState {
 
         // 2. Canvas viewports (images + overlays via fast GDI StretchDIBits + AlphaBlend)
         if self.source.is_none() {
-            let area = self.pane_bounds[0];
-            let card = Rect::new(area.x + (area.w - 420).max(0) / 2, area.y + (area.h - 150).max(0) / 2, 420.min(area.w - 20), 150);
+            let center_w = (w - LEFT_W - SPLITTER_W - self.panel_width).max(160);
+            let center_h = (h - HEADER_H - FOOTER_H).max(160);
+            let card_w = 420.min(center_w - 20);
+            let card_h = 150;
+            let card = Rect::new(
+                LEFT_W + (center_w - card_w).max(0) / 2,
+                HEADER_H + (center_h - card_h).max(0) / 2,
+                card_w,
+                card_h,
+            );
             {
                 let buf = self.backbuffer.pixels_mut();
                 rounded_rect(buf, w, h, card, 10.0, SURFACE, Some(BORDER));
@@ -1064,13 +1120,10 @@ impl AppState {
         }
 
         // 3. Header controls
-        draw_text(mem_dc, self.fonts.bold, Rect::new(42, 0, 108, HEADER_H), "StampVector", TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        self.draw_btn(&mut next_id, hover, Rect::new(152, 8, 142, 30), "Открыть файл / PDF", true, false, false, HitAction::Open);
-        self.draw_btn(&mut next_id, hover, Rect::new(302, 8, 126, 30), "Вставить (Ctrl+V)", true, false, false, HitAction::Paste);
-        let has_vec = self.geometry.is_some();
-        let has_src = self.source.is_some();
-        self.draw_btn(&mut next_id, hover, Rect::new(436, 8, 126, 30), "Сохранить SVG", has_vec, false, true, HitAction::SaveSvg);
-        self.draw_btn(&mut next_id, hover, Rect::new(570, 8, 118, 30), "Сохранить PNG", has_src, false, false, HitAction::SavePng);
+        draw_text(mem_dc, self.fonts.bold, Rect::new(42, 0, 128, HEADER_H), &format!("StampVector {}", env!("CARGO_PKG_VERSION")), TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(&mut next_id, hover, Rect::new(174, 8, 146, 30), "Открыть файл / PDF", true, false, false, HitAction::Open);
+        self.draw_btn(&mut next_id, hover, Rect::new(328, 8, 128, 30), "Вставить (Ctrl+V)", true, false, false, HitAction::Paste);
+        self.draw_btn(&mut next_id, hover, Rect::new(w - 234, 8, 108, 30), "Обновления", true, false, false, HitAction::CheckUpdates);
         self.draw_btn(&mut next_id, hover, Rect::new(w - 118, 8, 106, 30), "О программе", true, false, false, HitAction::About);
 
         // 4. Left Sidebar (Compare mode, Tools/Zoom, Regions)
@@ -1234,9 +1287,9 @@ impl AppState {
 
         draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "СРАВНЕНИЕ", MUTED, DT_LEFT | DT_SINGLELINE);
         y += 20;
-        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Рядом (2 окна)", true, self.compare_mode == CompareMode::SideBySide, false, HitAction::Compare(CompareMode::SideBySide));
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "2 окна", true, self.compare_mode == CompareMode::SideBySide, false, HitAction::Compare(CompareMode::SideBySide));
         y += 30;
-        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Переключение", true, self.compare_mode == CompareMode::Toggle, false, HitAction::Compare(CompareMode::Toggle));
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "1 окно", true, self.compare_mode == CompareMode::Toggle, false, HitAction::Compare(CompareMode::Toggle));
         y += 30;
         self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Наложение", true, self.compare_mode == CompareMode::Overlay, false, HitAction::Compare(CompareMode::Overlay));
         y += 32;
@@ -1250,11 +1303,16 @@ impl AppState {
             self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 25), "Вектор", true, self.overlay_only_vector, false, HitAction::ToggleOverlayOnlyVector);
             y += 30;
 
-            let swatches = [0xef4444u32, 0x3b6cf6, 0x16a34a, 0xf97316, 0x000000];
+            let swatches = [
+                0xef4444u32, 0x3b6cf6, 0x16a34a, 0xf97316,
+                0x67e8f9, 0xd1d5db, 0xfde047, 0x000000,
+            ];
             let bw = self.backbuffer.width;
             let bh = self.backbuffer.height;
             for (i, &col) in swatches.iter().enumerate() {
-                let sr = Rect::new(x + (i as i32) * 32, y, 24, 20);
+                let col_idx = (i % 4) as i32;
+                let row_idx = (i / 4) as i32;
+                let sr = Rect::new(x + col_idx * 32, y + row_idx * 24, 24, 18);
                 let active = self.overlay_color == col;
                 {
                     let buf = self.backbuffer.pixels_mut();
@@ -1263,7 +1321,7 @@ impl AppState {
                 self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::OverlayColor(col), enabled: true, cursor: IDC_HAND });
                 *next_id += 1;
             }
-            y += 26;
+            y += 48;
             let pct_str = format!("{:.0}%", self.overlay_opacity * 100.0);
             y = self.draw_slider(next_id, hover, x, y, pw, "Прозрачность", &pct_str, SliderKey::OverlayOpacity, 0, 100, 10);
         }
@@ -1351,23 +1409,11 @@ impl AppState {
         let thk_val = format!("{:+}", opts.thickness_pixels);
         y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий", &thk_val, SliderKey::Thickness, -16, 16, 1);
 
-        let uni_val = match opts.uniform_stroke_width {
-            ..=-1 => "Авто".into(),
-            0 => "Выкл".into(),
-            n => format!("{n} пикс"),
-        };
-        if self.selected_region.is_some() {
-            y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
-        }
-
         let adv_label = if self.show_advanced { "Дополнительно (скрыть) ▾" } else { "Дополнительно ▸" };
         self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 24), adv_label, true, self.show_advanced, false, HitAction::ToggleAdvanced);
         y += 30;
 
         if self.show_advanced {
-            if self.selected_region.is_none() {
-                y = self.draw_slider(next_id, hover, rx, y, pw, "Единая толщина", &uni_val, SliderKey::UniformStroke, 0, 24, 1);
-            }
             let spk_val = format!("{}", opts.minimum_component_pixels);
             y = self.draw_slider(next_id, hover, rx, y, pw, "Пятна (мин. пикс.)", &spk_val, SliderKey::MinPixels, 0, 100, 1);
 
@@ -1392,6 +1438,8 @@ impl AppState {
         y += 20;
         self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 30), "Сохранить SVG", self.geometry.is_some(), false, true, HitAction::SaveSvg);
         y += 34;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), "Сохранить PDF", self.geometry.is_some(), false, false, HitAction::SavePdf);
+        y += 32;
         self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), "Сохранить PNG (прозр.)", self.source.is_some(), false, false, HitAction::SavePng);
     }
 
@@ -1590,8 +1638,80 @@ fn slider_bounds(key: SliderKey) -> (i32, i32) {
         SliderKey::SmoothStep => (0, 16),
         SliderKey::Opttolerance => (0, 100),
         SliderKey::Thickness => (-16, 16),
-        SliderKey::UniformStroke => (0, 24),
         SliderKey::OverlayOpacity => (0, 100),
+    }
+}
+
+fn reveal_in_explorer(path: &Path) {
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut clean = abs.to_string_lossy().into_owned();
+    if let Some(stripped) = clean.strip_prefix("\\\\?\\") {
+        clean = stripped.to_owned();
+    }
+    let op = wide("open");
+    let exe = wide("explorer.exe");
+    let params = wide(&format!("/select,\"{clean}\""));
+    unsafe {
+        ShellExecuteW(0, op.as_ptr(), exe.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn open_url_in_browser(url: &str) {
+    let op = wide("open");
+    let target = wide(url);
+    unsafe {
+        ShellExecuteW(0, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
+    let clean = tag.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").split('-').next()?.parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").split('-').next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn show_update_result(hwnd: HWND, res: Result<Option<(String, String)>, String>) {
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let title = wide("Обновление StampVector");
+    match res {
+        Ok(Some((tag, url))) => {
+            let newer = match (parse_semver(&tag), parse_semver(current_ver)) {
+                (Some(latest), Some(cur)) => latest > cur,
+                _ => tag.trim_start_matches(['v', 'V']) != current_ver,
+            };
+            if newer {
+                let msg = wide(&format!(
+                    "Доступна новая версия StampVector {tag} (установлена v{current_ver}).\n\nОткрыть страницу скачивания на GitHub?"
+                ));
+                if unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
+                    open_url_in_browser(&url);
+                }
+            } else {
+                let msg = wide(&format!(
+                    "У вас установлена актуальная версия StampVector v{current_ver} (последний релиз: {tag})."
+                ));
+                unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+            }
+        }
+        Ok(None) => {
+            let msg = wide(&format!(
+                "Текущая версия: v{current_ver}.\nОпубликованных релизов на GitHub Releases пока нет.\n\nОткрыть страницу сборок GitHub Actions?"
+            ));
+            if unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
+                open_url_in_browser("https://github.com/konst252/StampVector/actions/workflows/russian-windows-portable.yml");
+            }
+        }
+        Err(err) => {
+            let msg = wide(&format!(
+                "Не удалось проверить обновления: {err}\n\nОткрыть страницу релизов на GitHub вручную?"
+            ));
+            if unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) } == IDYES {
+                open_url_in_browser("https://github.com/konst252/StampVector/releases");
+            }
+        }
     }
 }
 
@@ -1626,14 +1746,15 @@ fn save_file_dialog(hwnd: HWND, title: &str, filter: &str, def_ext: &str, defaul
 }
 
 fn show_about_dialog(hwnd: HWND) {
-    let title = wide("О программе StampVector");
-    let text = wide(
-        "StampVector — лёгкое 2D-приложение для быстрой векторизации печатей, штампов и логотипов.\n\n\
+    let title = wide(&format!("О программе StampVector v{}", env!("CARGO_PKG_VERSION")));
+    let text = wide(&format!(
+        "StampVector v{} — лёгкое 2D-приложение для быстрой векторизации печатей, штампов и логотипов.\n\n\
          • Быстрый движок Potrace и нативный 2D-рендер без тяжёлых 3D-шейдеров\n\
          • Настройки в стиле Inkscape: порог яркости, инверсия, пятна, сглаживание углов, оптимизация, толщина линий\n\
          • Импорт PNG/JPG/BMP/TIFF/GIF, буфер обмена (Ctrl+V) и страницы PDF\n\
-         • Экспорт в чистый чёрный SVG без растра и PNG с прозрачным фоном\n\n\
+         • Экспорт в чистый чёрный SVG, векторный PDF и PNG с прозрачным фоном\n\n\
          Основано на движке OpenVector. Лицензия AGPL-3.0.",
+        env!("CARGO_PKG_VERSION"),
     );
     unsafe {
         MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
@@ -2096,7 +2217,7 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
         SetProcessDPIAware();
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("StampVectorWin2D");
-        let title = wide("StampVector");
+        let title = wide(&format!("StampVector v{}", env!("CARGO_PKG_VERSION")));
         let icon = LoadIconW(hinstance, 1 as *const u16);
 
         let wc = WNDCLASSEXW {

@@ -2,10 +2,12 @@ Unicode true
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "FileFunc.nsh"
 
 Name "StampVector"
 OutFile "${OUTPUT}"
 InstallDir "$LOCALAPPDATA\Programs\StampVector"
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "InstallLocation"
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
 !define MUI_ICON "${APP_ICON}"
@@ -35,6 +37,16 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+!macro RegisterContextExt ext
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\${ext}\shell\OpenInStampVector" "" "Открыть в SV"
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\${ext}\shell\OpenInStampVector" "Icon" "$INSTDIR\StampVector.exe,0"
+  WriteRegStr HKCU "Software\Classes\SystemFileAssociations\${ext}\shell\OpenInStampVector\command" "" '"$INSTDIR\StampVector.exe" "%1"'
+!macroend
+
+!macro UnregisterContextExt ext
+  DeleteRegKey HKCU "Software\Classes\SystemFileAssociations\${ext}\shell\OpenInStampVector"
+!macroend
+
 Section "StampVector"
   SetShellVarContext current
   SetRegView 64
@@ -52,6 +64,23 @@ Section "StampVector"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "NoModify" 1
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "NoRepair" 1
+  ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
+  WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector" "EstimatedSize" $0
+
+  ; Context menu "Открыть в SV" for supported raster and PDF formats (Windows 10/11 per-user)
+  !insertmacro RegisterContextExt ".png"
+  !insertmacro RegisterContextExt ".jpg"
+  !insertmacro RegisterContextExt ".jpeg"
+  !insertmacro RegisterContextExt ".bmp"
+  !insertmacro RegisterContextExt ".tif"
+  !insertmacro RegisterContextExt ".tiff"
+  !insertmacro RegisterContextExt ".gif"
+  !insertmacro RegisterContextExt ".pdf"
+
+  WriteRegStr HKCU "Software\Classes\Applications\StampVector.exe" "FriendlyAppName" "StampVector"
+  WriteRegStr HKCU "Software\Classes\Applications\StampVector.exe\shell\open" "FriendlyAppName" "Открыть в SV"
+  WriteRegStr HKCU "Software\Classes\Applications\StampVector.exe\shell\open\command" "" '"$INSTDIR\StampVector.exe" "%1"'
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd
 
 Function un.DeletePackageFile
@@ -89,4 +118,14 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\StampVector\Uninstall.lnk"
   RMDir "$SMPROGRAMS\StampVector"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\StampVector"
+  !insertmacro UnregisterContextExt ".png"
+  !insertmacro UnregisterContextExt ".jpg"
+  !insertmacro UnregisterContextExt ".jpeg"
+  !insertmacro UnregisterContextExt ".bmp"
+  !insertmacro UnregisterContextExt ".tif"
+  !insertmacro UnregisterContextExt ".tiff"
+  !insertmacro UnregisterContextExt ".gif"
+  !insertmacro UnregisterContextExt ".pdf"
+  DeleteRegKey HKCU "Software\Classes\Applications\StampVector.exe"
+  System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
 SectionEnd

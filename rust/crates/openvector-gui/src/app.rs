@@ -1802,16 +1802,6 @@ impl OpenVectorApp {
                     bar.child(self.control("batch", if self.batch.is_some() { "Одно изображение" } else { "Пакетная обработка" }, !self.busy, self.batch.is_some(), Action::Batch, cx))
                         .child(self.control("export", "Экспорт", !self.busy && self.batch.is_none() && self.document.as_ref().is_some_and(|doc| doc.vectors.is_some()), false, Action::Export, cx))
                 })
-                .when(self.stamp_workspace, |bar| {
-                    let has_doc = self.document.is_some();
-                    let has_vec = self.document.as_ref().is_some_and(|doc| doc.vectors.is_some());
-                    bar.child(primary_button("header-stamp-svg", "Сохранить SVG", !self.busy && has_vec).when(!self.busy && has_vec && self.dialog.is_none(), |d| {
-                        d.on_click(cx.listener(|app, _, window, cx| app.stamp_action(StampAction::ExportSvg, window, cx)))
-                    }))
-                    .child(button("header-stamp-png", "Сохранить PNG", !self.busy && has_doc, false).when(!self.busy && has_doc && self.dialog.is_none(), |d| {
-                        d.on_click(cx.listener(|app, _, window, cx| app.stamp_action(StampAction::ExportPng, window, cx)))
-                    }))
-                })
                 .when(!self.stamp_only, |bar| {
                     bar.child(self.control("stamp-workspace", if self.stamp_workspace { "Обычный режим" } else { "Подготовка штампа" }, !self.busy && self.batch.is_none(), self.stamp_workspace, Action::ToggleStampWorkspace, cx))
                 })

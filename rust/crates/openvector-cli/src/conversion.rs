@@ -141,8 +141,8 @@ pub fn vectorize(args:&[String])->Result<()>{
     let stamp_requested=args.flag("stamp")||args.flag("stamp-invert")||args.flag("stamp-preserve-details")||args.flag("stamp-adaptive")||args.flag("stamp-subpixel")||args.flag("no-stamp-subpixel")
         ||["stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-smooth-step","stamp-regions","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing"].iter().any(|k|args.get(k).is_some());
     if stamp_requested{
-        if bitmap.is_some()&&format!="png"{return Err("Stamp mode supports SVG and transparent PNG output.".into());}
-        if bitmap.is_none()&&format!="svg"{return Err("Stamp mode supports SVG and transparent PNG output.".into());}
+        if bitmap.is_some()&&format!="png"{return Err("Stamp mode supports SVG, PDF and transparent PNG output.".into());}
+        if bitmap.is_none()&&format!="svg"&&format!="pdf"{return Err("Stamp mode supports SVG, PDF and transparent PNG output.".into());}
         let block=parse_i32_arg(&args,"stamp-adaptive-block",31,5,151)? as usize;
         let stamp_options=StampTraceOptions{
             threshold:parse_i32_arg(&args,"stamp-threshold",128,0,255)? as u8,
@@ -178,6 +178,8 @@ pub fn vectorize(args:&[String])->Result<()>{
         let (binary,geometry)=trace_stamp_with_regions(decoded.width,decoded.height,&decoded.bgra,stamp_options,vector_options,&regions,None)?;
         let bytes=if format=="png"{
             export_stamp_transparent_png(binary.width,binary.height,Some(&binary.bgra),Some(&geometry),scale)?
+        }else if format=="pdf"{
+            openvector::pdf::export_stamp_pdf(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64)).map_err(|e|e.to_string())?
         }else{
             export_stamp_svg(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64)).map_err(|e|e.to_string())?.into_bytes()
         };

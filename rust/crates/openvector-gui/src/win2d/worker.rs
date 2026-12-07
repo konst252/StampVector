@@ -75,6 +75,7 @@ pub enum WorkerCommand {
         regions: Vec<StampRegion>,
         trace_vectors: bool,
     },
+    CheckUpdates,
     Shutdown,
 }
 
@@ -97,6 +98,7 @@ pub enum WorkerEvent {
         elapsed_ms: u64,
         contours: usize,
     },
+    UpdateChecked(Result<Option<(String, String)>, String>),
     Error(String),
 }
 
@@ -570,8 +572,88 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                     Err(err) => push_event(hwnd, &shared, WorkerEvent::Error(err)),
                 }
             }
+            WorkerCommand::CheckUpdates => {
+                push_event(hwnd, &shared, WorkerEvent::UpdateChecked(fetch_latest_github_release()));
+            }
         }
     }
+}
+
+fn fetch_latest_github_release() -> Result<Option<(String, String)>, String> {
+    use super::ffi::*;
+    use std::ffi::c_void;
+
+    let agent = wide("StampVector/1.1");
+    let host = wide("api.github.com");
+    let verb = wide("GET");
+    let path = wide("/repos/konst252/StampVector/releases/latest");
+    let headers = wide("Accept: application/vnd.github+json\r\nUser-Agent: StampVector\r\n");
+
+    let mut body = Vec::new();
+    unsafe {
+        let session = WinHttpOpen(agent.as_ptr(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, std::ptr::null(), std::ptr::null(), 0);
+        if session.is_null() {
+            return Err("Не удалось инициализировать WinHTTP.".into());
+        }
+        WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+        let connect = WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
+        if connect.is_null() {
+            WinHttpCloseHandle(session);
+            return Err("Не удалось подключиться к api.github.com.".into());
+        }
+        let request = WinHttpOpenRequest(
+            connect,
+            verb.as_ptr(),
+            path.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            WINHTTP_FLAG_SECURE,
+        );
+        if request.is_null() {
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("Не удалось создать запрос к GitHub.".into());
+        }
+        let ok = WinHttpSendRequest(request, headers.as_ptr(), u32::MAX, std::ptr::null(), 0, 0, 0) != 0
+            && WinHttpReceiveResponse(request, std::ptr::null_mut()) != 0;
+        if !ok {
+            WinHttpCloseHandle(request);
+            WinHttpCloseHandle(connect);
+            WinHttpCloseHandle(session);
+            return Err("Нет ответа от GitHub. Проверьте подключение к интернету.".into());
+        }
+        loop {
+            let mut avail: DWORD = 0;
+            if WinHttpQueryDataAvailable(request, &mut avail) == 0 || avail == 0 {
+                break;
+            }
+            let chunk_len = (avail as usize).min(64 * 1024);
+            let mut chunk = vec![0u8; chunk_len];
+            let mut read: DWORD = 0;
+            if WinHttpReadData(request, chunk.as_mut_ptr() as *mut c_void, chunk_len as DWORD, &mut read) == 0 || read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read as usize]);
+            if body.len() > 256 * 1024 {
+                break;
+            }
+        }
+        WinHttpCloseHandle(request);
+        WinHttpCloseHandle(connect);
+        WinHttpCloseHandle(session);
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| "Не удалось разобрать ответ GitHub.".to_string())?;
+    let Some(tag) = json["tag_name"].as_str() else {
+        return Ok(None);
+    };
+    let url = json["html_url"]
+        .as_str()
+        .unwrap_or("https://github.com/konst252/StampVector/releases/latest")
+        .to_string();
+    Ok(Some((tag.to_string(), url)))
 }
 
 #[allow(clippy::too_many_arguments)]

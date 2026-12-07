@@ -14,6 +14,7 @@ pub type HINSTANCE = isize;
 pub type HGLOBAL = isize;
 pub type HGDIOBJ = isize;
 pub type HDROP = isize;
+pub type HINTERNET = *mut c_void;
 pub type BOOL = i32;
 pub type UINT = u32;
 pub type DWORD = u32;
@@ -241,6 +242,11 @@ pub const MB_ICONINFORMATION: UINT = 0x0000_0040;
 pub const MB_ICONWARNING: UINT = 0x0000_0030;
 pub const MB_ICONERROR: UINT = 0x0000_0010;
 pub const IDYES: i32 = 6;
+pub const SW_SHOWNORMAL: i32 = 1;
+
+pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
+pub const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
+pub const INTERNET_DEFAULT_HTTPS_PORT: u16 = 443;
 
 pub const CF_DIB: UINT = 8;
 pub const CF_HDROP: UINT = 15;
@@ -406,6 +412,65 @@ unsafe extern "system" {
     pub fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
     pub fn DragQueryFileW(hDrop: HDROP, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
     pub fn DragFinish(hDrop: HDROP);
+    pub fn ShellExecuteW(
+        hwnd: HWND,
+        lpOperation: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShowCmd: i32,
+    ) -> HINSTANCE;
+}
+
+#[link(name = "winhttp")]
+unsafe extern "system" {
+    pub fn WinHttpOpen(
+        pszAgentW: *const u16,
+        dwAccessType: DWORD,
+        pszProxyW: *const u16,
+        pszProxyBypassW: *const u16,
+        dwFlags: DWORD,
+    ) -> HINTERNET;
+    pub fn WinHttpSetTimeouts(
+        hInternet: HINTERNET,
+        nResolveTimeout: i32,
+        nConnectTimeout: i32,
+        nSendTimeout: i32,
+        nReceiveTimeout: i32,
+    ) -> BOOL;
+    pub fn WinHttpConnect(
+        hSession: HINTERNET,
+        pswzServerName: *const u16,
+        nServerPort: u16,
+        dwReserved: DWORD,
+    ) -> HINTERNET;
+    pub fn WinHttpOpenRequest(
+        hConnect: HINTERNET,
+        pwszVerb: *const u16,
+        pwszObjectName: *const u16,
+        pwszVersion: *const u16,
+        pwszReferrer: *const u16,
+        ppwszAcceptTypes: *const *const u16,
+        dwFlags: DWORD,
+    ) -> HINTERNET;
+    pub fn WinHttpSendRequest(
+        hRequest: HINTERNET,
+        lpszHeaders: *const u16,
+        dwHeadersLength: DWORD,
+        lpOptional: *const c_void,
+        dwOptionalLength: DWORD,
+        dwTotalLength: DWORD,
+        dwContext: usize,
+    ) -> BOOL;
+    pub fn WinHttpReceiveResponse(hRequest: HINTERNET, lpReserved: *mut c_void) -> BOOL;
+    pub fn WinHttpQueryDataAvailable(hRequest: HINTERNET, lpdwNumberOfBytesAvailable: *mut DWORD) -> BOOL;
+    pub fn WinHttpReadData(
+        hRequest: HINTERNET,
+        lpBuffer: *mut c_void,
+        dwNumberOfBytesToRead: DWORD,
+        lpdwNumberOfBytesRead: *mut DWORD,
+    ) -> BOOL;
+    pub fn WinHttpCloseHandle(hInternet: HINTERNET) -> BOOL;
 }
 
 #[link(name = "dwmapi")]

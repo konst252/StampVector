@@ -621,15 +621,21 @@ fn presentation(document: &ImageDocument, stamp_geometry: Option<&FittedGeometry
 }
 
 fn export(document: &mut ImageDocument, stamp_geometry: Option<&FittedGeometry>, path: &Path, options: &Value, stamp_mode: bool, cancelled: &AtomicBool, events: &mpsc::Sender<Event>) -> Result<(), String> {
-    if stamp_mode && path.extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("svg")) {
+    let is_svg = path.extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("svg"));
+    let is_pdf = path.extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("pdf"));
+    if stamp_mode && (is_svg || is_pdf) {
         if cancelled.load(Ordering::Acquire) { return Err(CANCEL_TASK.into()); }
         let state = document.state();
         let doc_geo = if stamp_geometry.is_none() { document.presentation_geometry() } else { None };
         let geometry = stamp_geometry.or(doc_geo.as_deref()).ok_or("Сначала завершите трассировку макета штампа.")?;
         let input = VectorOutputInput::new(geometry, state.original.width as i64, state.original.height as i64);
-        let svg = openvector::svg::export_stamp_svg(&input).map_err(|error| error.to_string())?;
+        let bytes = if is_pdf {
+            openvector::pdf::export_stamp_pdf(&input).map_err(|error| error.to_string())?
+        } else {
+            openvector::svg::export_stamp_svg(&input).map_err(|error| error.to_string())?.into_bytes()
+        };
         if cancelled.load(Ordering::Acquire) { return Err(CANCEL_TASK.into()); }
-        std::fs::write(path, svg).map_err(|error| format!("Cannot save {}: {error}", path.display()))?;
+        std::fs::write(path, bytes).map_err(|error| format!("Cannot save {}: {error}", path.display()))?;
         return Ok(());
     }
     let options = read_export_options(options, ExportOptions::default()).map_err(|error| error.to_string())?;

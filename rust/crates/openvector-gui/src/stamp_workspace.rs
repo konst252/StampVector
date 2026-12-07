@@ -65,6 +65,7 @@ pub(super) enum StampAction {
     ResetSettings,
     RestoreOriginal,
     ExportSvg,
+    ExportPdf,
     ExportPng,
     PdfPageDelta(i32),
     PdfDpi(u32),
@@ -265,11 +266,14 @@ impl StampWorkspaceState {
     }
 }
 
-const OVERLAY_COLORS: [(u32, &str); 5] = [
+const OVERLAY_COLORS: [(u32, &str); 8] = [
     (0xef4444, "Красный"),
-    (0x3b6cf6, "Индиго"),
+    (0x3b6cf6, "Синий"),
     (0x16a34a, "Зелёный"),
-    (0xea580c, "Оранжевый"),
+    (0xf97316, "Оранжевый"),
+    (0x67e8f9, "Светло-бирюзовый"),
+    (0xd1d5db, "Светло-серый"),
+    (0xfde047, "Светло-жёлтый"),
     (0x000000, "Чёрный"),
 ];
 
@@ -504,6 +508,9 @@ impl OpenVectorApp {
             }
             StampAction::ExportSvg => {
                 self.choose_stamp_export("svg", window, cx);
+            }
+            StampAction::ExportPdf => {
+                self.choose_stamp_export("pdf", window, cx);
             }
             StampAction::ExportPng => {
                 self.choose_stamp_export("png", window, cx);
@@ -1009,7 +1016,7 @@ impl OpenVectorApp {
                     .gap_1()
                     .child(self.stamp_btn(
                         "cmp-side",
-                        "Рядом (2 окна)",
+                        "2 окна",
                         has_doc,
                         mode == StampCompareMode::SideBySide,
                         StampAction::CompareMode(StampCompareMode::SideBySide),
@@ -1017,7 +1024,7 @@ impl OpenVectorApp {
                     ))
                     .child(self.stamp_btn(
                         "cmp-toggle",
-                        "Переключение",
+                        "1 окно",
                         has_doc,
                         mode == StampCompareMode::Toggle,
                         StampAction::CompareMode(StampCompareMode::Toggle),
@@ -1068,7 +1075,7 @@ impl OpenVectorApp {
                                 cx,
                             ),
                         ]))
-                        .child(div().flex().items_center().justify_between().py_1().children(
+                        .child(div().flex().flex_wrap().items_center().gap_2().py_1().children(
                             OVERLAY_COLORS.into_iter().map(|(hex, name)| {
                                 let selected = self.stamp.overlay_color == hex;
                                 hint(
@@ -1271,8 +1278,7 @@ impl OpenVectorApp {
                         .child(self.stamp_slider("alphamax", "Сглаживание углов", 0, 134, 5, cx))
                         .child(self.stamp_slider("smooth_max_step", "Шаг сглаживания (зубцы)", 0, 16, 1, cx))
                         .child(self.stamp_slider("opttolerance", "Оптимизация", 0, 100, 5, cx))
-                        .child(self.stamp_slider("thickness", "Толщина линий (пикс.)", -16, 16, 1, cx))
-                        .child(self.stamp_slider("uniform_stroke", "Единая толщина штриха", 0, 24, 1, cx)),
+                        .child(self.stamp_slider("thickness", "Толщина линий (пикс.)", -16, 16, 1, cx)),
                 ))
                 .child(group(
                     "Правки",
@@ -1303,6 +1309,14 @@ impl OpenVectorApp {
                                     }))
                                 }),
                         )
+                        .child(self.stamp_btn(
+                            "stamp-export-pdf",
+                            "Сохранить PDF",
+                            !self.busy && has_vectors,
+                            false,
+                            StampAction::ExportPdf,
+                            cx,
+                        ))
                         .child(self.stamp_btn(
                             "stamp-export-png",
                             "Сохранить PNG (прозр.)",

@@ -8,7 +8,7 @@ on:
       - stamp-workflow
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: russian-portable-${{ github.ref }}
@@ -53,3 +53,18 @@ jobs:
             windows-packages/*-Setup.exe
           if-no-files-found: error
           retention-days: 30
+      - name: Publish GitHub Release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" windows-packages/*-portable.zip windows-packages/*-Setup.exe --clobber
+          else
+            gh release create "$TAG" windows-packages/*-portable.zip windows-packages/*-Setup.exe \
+              --target "${{ github.sha }}" \
+              --title "StampVector ${TAG}" \
+              --notes "Сборка StampVector ${TAG} для Windows x64 (Portable ZIP и установщик Setup.exe)."
+          fi
