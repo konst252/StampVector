@@ -1755,7 +1755,7 @@ fn show_about_dialog(hwnd: HWND) {
          • Экспорт в чистый чёрный SVG, векторный PDF и PNG с прозрачным фоном\n\n\
          Основано на движке OpenVector. Лицензия AGPL-3.0.",
         env!("CARGO_PKG_VERSION"),
-    );
+    ));
     unsafe {
         MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION);
     }
