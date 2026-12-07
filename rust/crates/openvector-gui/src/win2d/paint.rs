@@ -540,6 +540,7 @@ pub fn paint_vector_contours(
     zoom: f64,
     geometry: &openvector::contour_fitting::FittedGeometry,
     stroke_rgb: u32,
+    stroke_width: i32,
 ) {
     if geometry.regions.is_empty() {
         return;
@@ -547,7 +548,7 @@ pub fn paint_vector_contours(
     unsafe {
         let saved = SaveDC(mem_dc);
         IntersectClipRect(mem_dc, viewport.x, viewport.y, viewport.right(), viewport.bottom());
-        let pen = CreatePen(PS_SOLID, 2, colorref(stroke_rgb));
+        let pen = CreatePen(PS_SOLID, stroke_width.clamp(1, 2), colorref(stroke_rgb));
         let old_pen = SelectObject(mem_dc, pen);
         let to_pt = |x: f64, y: f64| POINT {
             x: viewport.x + (origin_x + x * zoom).round() as i32,

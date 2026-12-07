@@ -170,8 +170,8 @@ impl Default for StampVectorOptions {
     fn default() -> Self {
         Self {
             alphamax: 1.0,
-            smooth_max_step: 4.0,
-            subpixel_snap: true,
+            smooth_max_step: 0.0,
+            subpixel_snap: false,
             opttolerance: 0.2,
             smoothness: 4,
             curve_complexity: 8,
@@ -1918,11 +1918,55 @@ mod tests {
                 contrast: 40,
                 ..StampTraceOptions::default()
             },
-            StampVectorOptions::default(),
+            StampVectorOptions {
+                subpixel_snap: true,
+                ..StampVectorOptions::default()
+            },
             &[],
         )
         .unwrap();
         assert!(mask.iter().any(|&v| v));
         assert!(!geometry.regions.is_empty());
+    }
+
+    #[test]
+    fn default_vector_options_trace_round_o_smoothly_like_inkscape() {
+        let w = 48usize;
+        let h = 48usize;
+        let mut raw = vec![255u8; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f64 + 0.5 - 24.0;
+                let dy = y as f64 + 0.5 - 24.0;
+                let r = (dx * dx + dy * dy).sqrt();
+                if (10.0..=19.0).contains(&r) {
+                    raw[y * w + x] = 0;
+                }
+            }
+        }
+        let (_, geometry) = trace_stamp_with_regions(
+            w,
+            h,
+            &pixels(&raw),
+            StampTraceOptions {
+                threshold: 115,
+                minimum_component_pixels: 2,
+                ..StampTraceOptions::default()
+            },
+            StampVectorOptions::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(geometry.regions.len(), 2, "ring O should have outer + inner contour");
+        // Smooth round ring must be represented predominantly by cubic Bezier curves, not faceted corners.
+        assert!(geometry.cubics.len() >= 8, "expected smooth cubics on round O, got {}", geometry.cubics.len());
+        let straight_edges = geometry
+            .regions
+            .iter()
+            .flat_map(|r| r.edges.iter())
+            .filter(|e| e[1] == 0)
+            .count();
+        assert_eq!(straight_edges, 0, "default Inkscape-aligned trace of round O must not emit corner facets");
     }
 }

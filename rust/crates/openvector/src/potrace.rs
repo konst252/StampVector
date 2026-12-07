@@ -301,6 +301,14 @@ fn bezier(t: f64, p0: DPoint, p1: DPoint, p2: DPoint, p3: DPoint) -> DPoint {
     )
 }
 
+fn bezier_deriv(t: f64, p0: DPoint, p1: DPoint, p2: DPoint, p3: DPoint) -> DPoint {
+    let s = 1.0 - t;
+    DPoint::new(
+        3.0 * (s * s * (p1.x - p0.x) + 2.0 * s * t * (p2.x - p1.x) + t * t * (p3.x - p2.x)),
+        3.0 * (s * s * (p1.y - p0.y) + 2.0 * s * t * (p2.y - p1.y) + t * t * (p3.y - p2.y)),
+    )
+}
+
 fn cyclic(a: i32, b: i32, c: i32) -> bool {
     if a <= c {
         a <= b && b < c
@@ -842,13 +850,13 @@ fn segment_end(seg: CurveTag) -> DPoint {
     }
 }
 
-fn try_merge_bezier_run(
+fn try_merge_bezier_run_with_err(
     ordered: &[CurveTag],
     initial_start: DPoint,
     end_idx: usize,
     start_idx: usize,
     tolerance: f64,
-) -> Option<CurveTag> {
+) -> Option<(CurveTag, f64)> {
     let count = end_idx - start_idx + 1;
     if count < 2 {
         return None;
@@ -966,16 +974,107 @@ fn try_merge_bezier_run(
     let new_c1 = DPoint::new(p0.x + alpha * u0.x, p0.y + alpha * u0.y);
     let new_c2 = DPoint::new(p3.x + beta * u3.x, p3.y + beta * u3.y);
 
-    // Ensure every sampled point stays within tolerance of the merged cubic.
+    // Ensure every sampled point stays within orthogonal tolerance of the merged cubic.
+    let mut max_err = 0.0f64;
     for (idx, &q) in samples.iter().enumerate() {
         let t = cum[idx] / total_len;
         let fit = bezier(t, p0, new_c1, new_c2, p3);
-        if ddist(fit, q) > tolerance {
+        let mut err = ddist(fit, q);
+        if err > tolerance {
+            let deriv = bezier_deriv(t, p0, new_c1, new_c2, p3);
+            let d2 = deriv.x * deriv.x + deriv.y * deriv.y;
+            if d2 > 1e-9 {
+                let dt = ((fit.x - q.x) * deriv.x + (fit.y - q.y) * deriv.y) / d2;
+                let t2 = (t - dt).clamp(0.0, 1.0);
+                let fit2 = bezier(t2, p0, new_c1, new_c2, p3);
+                let err2 = ddist(fit2, q);
+                if err2 < err {
+                    err = err2;
+                }
+            }
+        }
+        if err > tolerance {
             return None;
+        }
+        max_err = max_err.max(err);
+    }
+
+    Some((CurveTag::Bezier(new_c1, new_c2, p3), max_err))
+}
+
+/// Shortest-path DP optimization across a contiguous slice of `Bezier` segments `ordered[run_start..run_end]`.
+/// Returns `(optimized_segments, first_span_len)`.
+fn dp_optimize_bezier_run(
+    ordered: &[CurveTag],
+    run_start: usize,
+    run_end: usize,
+    tolerance: f64,
+) -> (Vec<CurveTag>, usize) {
+    let m = ordered.len();
+    let k = run_end - run_start;
+    if k < 2 {
+        return (ordered[run_start..run_end].to_vec(), k);
+    }
+
+    let run_initial_pt = segment_end(ordered[(run_start + m - 1) % m]);
+    let seg_start = |local_idx: usize| -> DPoint {
+        if local_idx == 0 {
+            run_initial_pt
+        } else {
+            segment_end(ordered[run_start + local_idx - 1])
+        }
+    };
+
+    const MAX_SPAN: usize = 16;
+    let mut best_count = vec![usize::MAX; k + 1];
+    let mut best_err = vec![f64::INFINITY; k + 1];
+    let mut choice: Vec<Option<(usize, CurveTag)>> = vec![None; k + 1];
+    best_count[0] = 0;
+    best_err[0] = 0.0;
+
+    for i in 0..k {
+        if best_count[i] == usize::MAX {
+            continue;
+        }
+        let next_count = best_count[i] + 1;
+        // 1. Keep single original segment.
+        let single_err = best_err[i];
+        if next_count < best_count[i + 1] || (next_count == best_count[i + 1] && single_err < best_err[i + 1]) {
+            best_count[i + 1] = next_count;
+            best_err[i + 1] = single_err;
+            choice[i + 1] = Some((i, ordered[run_start + i]));
+        }
+        // 2. Try merging 2..=MAX_SPAN consecutive Bezier segments.
+        let start_pt = seg_start(i);
+        let max_j = (i + MAX_SPAN).min(k);
+        for j in (i + 1)..max_j {
+            let Some((merged, err)) =
+                try_merge_bezier_run_with_err(ordered, start_pt, run_start + j, run_start + i, tolerance)
+            else {
+                break;
+            };
+            let cand_err = best_err[i] + err;
+            if next_count < best_count[j + 1] || (next_count == best_count[j + 1] && cand_err < best_err[j + 1]) {
+                best_count[j + 1] = next_count;
+                best_err[j + 1] = cand_err;
+                choice[j + 1] = Some((i, merged));
+            }
         }
     }
 
-    Some(CurveTag::Bezier(new_c1, new_c2, p3))
+    let mut out = Vec::with_capacity(best_count[k].min(k));
+    let mut cur = k;
+    let mut first_span = k;
+    while cur > 0 {
+        let (prev, seg) = choice[cur].expect("DP always has single-segment fallback");
+        if prev == 0 {
+            first_span = cur;
+        }
+        out.push(seg);
+        cur = prev;
+    }
+    out.reverse();
+    (out, first_span)
 }
 
 fn optimize_curves(segments: &[CurveTag], tolerance: f64) -> Vec<CurveTag> {
@@ -992,6 +1091,30 @@ fn optimize_curves(segments: &[CurveTag], tolerance: f64) -> Vec<CurveTag> {
         .unwrap_or(0);
     let ordered: Vec<CurveTag> = (0..m).map(|k| segments[(start_offset + k) % m]).collect();
 
+    // Closed smooth loop with no corners: run DP once to locate an optimal breakpoint, then re-run
+    // rotated to that breakpoint so the arbitrary pixel start index never splits an arc.
+    if start_offset == 0 && ordered.iter().all(|s| matches!(s, CurveTag::Bezier(_, _, _))) {
+        let (pass1, first_span) = dp_optimize_bezier_run(&ordered, 0, m, tolerance);
+        let mut best = if first_span > 0 && first_span < m {
+            let rotated: Vec<CurveTag> = (0..m).map(|k| ordered[(first_span + k) % m]).collect();
+            let (pass2, _) = dp_optimize_bezier_run(&rotated, 0, m, tolerance);
+            if pass2.len() <= pass1.len() { pass2 } else { pass1 }
+        } else {
+            pass1
+        };
+        while best.len() >= 4 {
+            let pair = [best[best.len() - 1], best[0]];
+            let pair_start = segment_end(best[best.len() - 2]);
+            if let Some((merged, _)) = try_merge_bezier_run_with_err(&pair, pair_start, 1, 0, tolerance) {
+                best[0] = merged;
+                best.pop();
+            } else {
+                break;
+            }
+        }
+        return best;
+    }
+
     let mut out = Vec::with_capacity(m);
     let mut i = 0usize;
     while i < m {
@@ -1000,39 +1123,14 @@ fn optimize_curves(segments: &[CurveTag], tolerance: f64) -> Vec<CurveTag> {
             i += 1;
             continue;
         }
-        let run_start_pt = segment_end(ordered[(i + m - 1) % m]);
-        let mut best_end = i;
-        let mut best_seg = ordered[i];
         let mut j = i + 1;
         while j < m && matches!(ordered[j], CurveTag::Bezier(_, _, _)) {
-            // Never collapse a closed smooth loop below 3 segments.
-            if start_offset == 0 && out.len() + 1 + (m - 1 - j) < 3 {
-                break;
-            }
-            if let Some(merged) = try_merge_bezier_run(&ordered, run_start_pt, j, i, tolerance) {
-                best_end = j;
-                best_seg = merged;
-                j += 1;
-            } else {
-                break;
-            }
+            j += 1;
         }
-        out.push(best_seg);
-        i = best_end + 1;
+        let (optimized, _) = dp_optimize_bezier_run(&ordered, i, j, tolerance);
+        out.extend(optimized);
+        i = j;
     }
-
-    // Wrap-around merge for smooth closed loops (`start_offset == 0`): check last + first.
-    if start_offset == 0 && out.len() >= 4 {
-        if let (CurveTag::Bezier(_, _, _), CurveTag::Bezier(_, _, _)) = (out[out.len() - 1], out[0]) {
-            let pair = [out[out.len() - 1], out[0]];
-            let pair_start = segment_end(out[out.len() - 2]);
-            if let Some(merged) = try_merge_bezier_run(&pair, pair_start, 1, 0, tolerance) {
-                out[0] = merged;
-                out.pop();
-            }
-        }
-    }
-
     out
 }
 

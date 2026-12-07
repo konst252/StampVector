@@ -28,13 +28,16 @@ impl Scene {
         Ok(scene)
     }
     pub fn paint(&self, bounds: Bounds<Pixels>, view: &ViewerView, paths: bool, outline: bool, window: &mut Window) {
+        self.paint_with_width(bounds, view, paths, outline, 1.0, window);
+    }
+    pub fn paint_with_width(&self, bounds: Bounds<Pixels>, view: &ViewerView, paths: bool, outline: bool, stroke_width: f32, window: &mut Window) {
         let at = |x: f64, y: f64| point(bounds.origin.x + px((view.origin.x + x * view.zoom) as f32),
             bounds.origin.y + px((view.origin.y + y * view.zoom) as f32));
         let passes = [outline, true];
         let passes = &passes[..if paths && !outline { 2 } else { 1 }];
         for shape in &self.shapes {
             for stroke in passes {
-                let mut builder = if *stroke { PathBuilder::stroke(px(1.0)) } else { PathBuilder::fill() };
+                let mut builder = if *stroke { PathBuilder::stroke(px(stroke_width.clamp(1.0, 2.0))) } else { PathBuilder::fill() };
                 if outline { builder = builder.dash_array(&[px(4.0), px(3.0)]); }
                 for segment in &shape.segments {
                     match *segment {
@@ -52,7 +55,7 @@ impl Scene {
         }
     }
     /// Render black stamp vector contours with a user-selected overlay color and opacity.
-    pub fn paint_overlay(&self, bounds: Bounds<Pixels>, view: &ViewerView, color_rgb: u32, opacity: f32, stroke_outline: bool, window: &mut Window) {
+    pub fn paint_overlay(&self, bounds: Bounds<Pixels>, view: &ViewerView, color_rgb: u32, opacity: f32, stroke_outline: bool, stroke_width: f32, window: &mut Window) {
         let at = |x: f64, y: f64| point(bounds.origin.x + px((view.origin.x + x * view.zoom) as f32),
             bounds.origin.y + px((view.origin.y + y * view.zoom) as f32));
         let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -69,7 +72,7 @@ impl Scene {
             let passes = if stroke_outline { &[false, true][..] } else { &[false][..] };
             for &stroke in passes {
                 let mut builder = if stroke {
-                    PathBuilder::stroke(px(2.0))
+                    PathBuilder::stroke(px(stroke_width.clamp(1.0, 2.0)))
                 } else {
                     PathBuilder::fill().with_style(gpui::PathStyle::Fill(gpui::FillOptions::even_odd()))
                 };

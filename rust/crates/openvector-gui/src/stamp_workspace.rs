@@ -52,6 +52,7 @@ pub(super) enum StampAction {
     ToggleOverlayOnlyOriginal,
     ToggleOverlayOnlyVector,
     OverlayColor(u32),
+    PathStrokeWidth(f32),
     Tool(StampTool),
     SelectRegion(Option<u64>),
     DeleteRegion(u64),
@@ -95,6 +96,7 @@ pub(super) struct StampWorkspaceState {
     pub overlay_color: u32,
     pub overlay_opacity: f32,
     pub overlay_cache: Option<(Arc<Vec<u8>>, u32, Arc<RenderImage>)>,
+    pub path_stroke_width: f32,
     pub tool: StampTool,
     pub region_drag: Option<(Point, Point)>,
     pub panel_width: f32,
@@ -139,6 +141,7 @@ impl Default for StampWorkspaceState {
             overlay_color: 0xef4444,
             overlay_opacity: 0.60,
             overlay_cache: None,
+            path_stroke_width: 1.0,
             tool: StampTool::Pan,
             region_drag: None,
             panel_width: 262.0,
@@ -389,6 +392,9 @@ impl OpenVectorApp {
             }
             StampAction::OverlayColor(color) => {
                 self.stamp.overlay_color = color;
+            }
+            StampAction::PathStrokeWidth(width) => {
+                self.stamp.path_stroke_width = if width <= 1.5 { 1.0 } else { 2.0 };
             }
             StampAction::Tool(tool) => {
                 self.stamp.tool = tool;
@@ -1129,7 +1135,25 @@ impl OpenVectorApp {
                             )
                             .child(self.control("s-zoom-in", "+", has_doc, false, Action::Zoom(10), cx).w(px(32.0))),
                     )
-                    .child(self.control("s-paths", "Показать контуры", has_vectors, self.show_paths, Action::Paths, cx)),
+                    .child(self.control("s-paths", "Показать контуры", has_vectors, self.show_paths, Action::Paths, cx))
+                    .child(segmented([
+                        self.stamp_btn(
+                            "s-path-1px",
+                            "1 пикс.",
+                            has_vectors,
+                            self.stamp.path_stroke_width <= 1.5,
+                            StampAction::PathStrokeWidth(1.0),
+                            cx,
+                        ),
+                        self.stamp_btn(
+                            "s-path-2px",
+                            "2 пикс.",
+                            has_vectors,
+                            self.stamp.path_stroke_width > 1.5,
+                            StampAction::PathStrokeWidth(2.0),
+                            cx,
+                        ),
+                    ])),
             ))
             .when(has_doc, |d| {
                 d.child(group(
@@ -1384,6 +1408,7 @@ impl OpenVectorApp {
         let view = self.view.clone();
         let paint_view = view.clone();
         let paths = self.show_paths;
+        let path_stroke_width = self.stamp.path_stroke_width;
         let overlay_color = self.stamp.overlay_color;
         let overlay_opacity = self.stamp.overlay_opacity;
         let has_overlay_raster = overlay_raster.is_some();
@@ -1417,9 +1442,9 @@ impl OpenVectorApp {
                 if paint_paths_needed {
                     if let Some(scene) = vectors {
                         if overlay_mode && !has_overlay_raster {
-                            scene.paint_overlay(bounds, &paint_view, overlay_color, overlay_opacity, paths, window);
+                            scene.paint_overlay(bounds, &paint_view, overlay_color, overlay_opacity, paths, path_stroke_width, window);
                         } else if paths {
-                            scene.paint(bounds, &paint_view, true, false, window);
+                            scene.paint_with_width(bounds, &paint_view, true, false, path_stroke_width, window);
                         }
                     }
                 }

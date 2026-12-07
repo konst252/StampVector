@@ -171,6 +171,7 @@ enum HitAction {
     Zoom100,
     ZoomStep(i32),
     ToggleShowPaths,
+    SetPathStrokeWidth(i32),
     SelectRegion(Option<u64>),
     DeleteRegion(u64),
     ToggleIsolateRegion,
@@ -242,6 +243,7 @@ struct AppState {
     overlay_color: u32,
     overlay_opacity: f32,
     show_paths: bool,
+    path_stroke_width: i32,
     tool: Tool,
 
     // Interaction state
@@ -311,6 +313,7 @@ impl AppState {
             overlay_color: 0xef4444,
             overlay_opacity: 0.60,
             show_paths: false,
+            path_stroke_width: 1,
             tool: Tool::Pan,
             hits: Vec::new(),
             hover_id: None,
@@ -819,6 +822,9 @@ impl AppState {
             HitAction::ToggleShowPaths => {
                 self.show_paths = !self.show_paths;
             }
+            HitAction::SetPathStrokeWidth(width) => {
+                self.path_stroke_width = width.clamp(1, 2);
+            }
             HitAction::SelectRegion(id) => {
                 self.selected_region = id;
                 if id.is_none() {
@@ -1155,7 +1161,7 @@ impl AppState {
                 } else {
                     ACCENT
                 };
-                paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, stroke);
+                paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, stroke, self.path_stroke_width);
             }
         }
 
@@ -1278,7 +1284,10 @@ impl AppState {
         self.draw_btn(next_id, hover, Rect::new(x + pw - 32, y, 32, 24), "+", self.source.is_some(), false, false, HitAction::ZoomStep(1));
         y += 29;
         self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Показать контуры", self.geometry.is_some(), self.show_paths, false, HitAction::ToggleShowPaths);
-        y += 36;
+        y += 29;
+        self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "1 пикс.", self.geometry.is_some(), self.path_stroke_width == 1, false, HitAction::SetPathStrokeWidth(1));
+        self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "2 пикс.", self.geometry.is_some(), self.path_stroke_width == 2, false, HitAction::SetPathStrokeWidth(2));
+        y += 32;
 
         draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (ТЕКСТ / ЛОГО)", MUTED, DT_LEFT | DT_SINGLELINE);
         y += 20;

@@ -138,7 +138,7 @@ pub fn vectorize(args:&[String])->Result<()>{
     let (mut recent,recent_replay)=recent_store(&args)?;let choice=profile(&args)?;let encoded=read_bytes(input)?;
     let pdf_page=parse_i32_arg(&args,"pdf-page",1,1,10000)? as usize - 1;
     let pdf_dpi=parse_i32_arg(&args,"pdf-dpi",300,72,1200)? as u32;
-    let stamp_requested=args.flag("stamp")||args.flag("stamp-invert")||args.flag("stamp-preserve-details")||args.flag("stamp-adaptive")||args.flag("no-stamp-subpixel")
+    let stamp_requested=args.flag("stamp")||args.flag("stamp-invert")||args.flag("stamp-preserve-details")||args.flag("stamp-adaptive")||args.flag("stamp-subpixel")||args.flag("no-stamp-subpixel")
         ||["stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-smooth-step","stamp-regions","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing"].iter().any(|k|args.get(k).is_some());
     if stamp_requested{
         if bitmap.is_some()&&format!="png"{return Err("Stamp mode supports SVG and transparent PNG output.".into());}
@@ -162,8 +162,8 @@ pub fn vectorize(args:&[String])->Result<()>{
         };
         let vector_options=StampVectorOptions{
             alphamax:parse_f64_arg(&args,"stamp-alphamax",1.0,0.0,1.334)?,
-            smooth_max_step:parse_f64_arg(&args,"stamp-smooth-step",4.0,0.0,64.0)?,
-            subpixel_snap:!args.flag("no-stamp-subpixel"),
+            smooth_max_step:parse_f64_arg(&args,"stamp-smooth-step",0.0,0.0,64.0)?,
+            subpixel_snap:args.flag("stamp-subpixel")&&!args.flag("no-stamp-subpixel"),
             opttolerance:parse_f64_arg(&args,"stamp-opttolerance",0.2,0.0,1.0)?,
             smoothness:parse_i32_arg(&args,"stamp-smoothness",4,1,12)?,
             curve_complexity:parse_i32_arg(&args,"stamp-curve-complexity",8,1,12)?,
