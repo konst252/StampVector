@@ -2623,7 +2623,7 @@ mod tests {
         assert!(svg.contains("fill=\"#1d4ed8\""));
         let pdf = crate::pdf::export_stamp_pdf_with_color(&input, color).unwrap();
         let pdf_txt = String::from_utf8_lossy(&pdf);
-        assert!(pdf_txt.contains(" rg\n") && !pdf_txt.contains("0 0 0 rg"));
+        assert!(pdf_txt.contains(" rg\r\n") && !pdf_txt.contains("0 0 0 rg"));
         let png = export_stamp_transparent_png_with_color(w, h, None, Some(&geometry), 1.0, color).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
     }
