@@ -262,6 +262,7 @@ impl StampRegion {
             rotation_deg: 0.0,
             pivot: None,
             symmetry: None,
+            symmetry_axis: None,
         })
     }
 
