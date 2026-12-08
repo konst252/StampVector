@@ -124,8 +124,54 @@ impl StampTraceOptions {
     }
 }
 
+/// Geometric selection shape for an independent processing region.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RegionShape {
+    #[default]
+    Rect,
+    Lasso,
+    Polygon,
+}
+
+/// Mirror symmetry mode inside a stamp region (source half -> target half).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SymmetryMode {
+    LeftToRight,
+    RightToLeft,
+    TopToBottom,
+    BottomToTop,
+}
+
+/// Standard stamp ink color presets: `(rgb, hex, Russian display name)`.
+pub const DEFAULT_STAMP_COLORS: [([u8; 3], &str, &str); 5] = [
+    ([0x00, 0x00, 0x00], "#000000", "Чёрный"),
+    ([0x1D, 0x4E, 0xD8], "#1D4ED8", "Синий"),
+    ([0x6D, 0x28, 0xD9], "#6D28D9", "Фиолетовый"),
+    ([0xDC, 0x26, 0x26], "#DC2626", "Красный"),
+    ([0x15, 0x80, 0x3D], "#15803D", "Зелёный"),
+];
+
+/// Parse `#RRGGBB` or `RRGGBB` into `[r, g, b]`.
+pub fn parse_hex_rgb(raw: &str) -> Option<[u8; 3]> {
+    let trimmed = raw.trim().trim_start_matches('#');
+    if trimmed.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Format `[r, g, b]` as uppercase `#RRGGBB`.
+pub fn format_rgb_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
 /// Independent processing region in source pixel coordinates.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StampRegion {
     pub id: u64,
@@ -134,6 +180,10 @@ pub struct StampRegion {
     pub y: usize,
     pub width: usize,
     pub height: usize,
+    #[serde(default)]
+    pub shape: RegionShape,
+    #[serde(default)]
+    pub polygon: Vec<[f64; 2]>,
     pub options: StampTraceOptions,
     #[serde(default)]
     pub alphamax: Option<f64>,
@@ -146,6 +196,129 @@ pub struct StampRegion {
     pub smoothness: Option<i32>,
     pub curve_complexity: Option<i32>,
     pub detect_corners: Option<bool>,
+    #[serde(default)]
+    pub straighten_hv: bool,
+    #[serde(default)]
+    pub rotation_deg: f64,
+    #[serde(default)]
+    pub pivot: Option<[f64; 2]>,
+    #[serde(default)]
+    pub symmetry: Option<SymmetryMode>,
+}
+
+impl StampRegion {
+    /// Construct a polygon/lasso region computing its integer bounding box clamped to `(img_w, img_h)`.
+    pub fn from_polygon(
+        id: u64,
+        name: String,
+        shape: RegionShape,
+        polygon: Vec<[f64; 2]>,
+        options: StampTraceOptions,
+        img_w: usize,
+        img_h: usize,
+    ) -> Option<Self> {
+        if polygon.len() < 3 || img_w == 0 || img_h == 0 {
+            return None;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &[px, py] in &polygon {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+        }
+        let x0 = min_x.floor().clamp(0.0, img_w as f64) as usize;
+        let y0 = min_y.floor().clamp(0.0, img_h as f64) as usize;
+        let x1 = max_x.ceil().clamp(0.0, img_w as f64) as usize;
+        let y1 = max_y.ceil().clamp(0.0, img_h as f64) as usize;
+        let w = x1.saturating_sub(x0);
+        let h = y1.saturating_sub(y0);
+        if w < 4 || h < 4 {
+            return None;
+        }
+        Some(Self {
+            id,
+            name,
+            x: x0,
+            y: y0,
+            width: w,
+            height: h,
+            shape,
+            polygon,
+            options,
+            alphamax: None,
+            opttolerance: None,
+            smooth_max_step: None,
+            subpixel_snap: None,
+            smoothness: None,
+            curve_complexity: None,
+            detect_corners: None,
+            straighten_hv: false,
+            rotation_deg: 0.0,
+            pivot: None,
+            symmetry: None,
+        })
+    }
+
+    /// Bounding center of this region in source coordinates.
+    pub fn center(&self) -> [f64; 2] {
+        [
+            self.x as f64 + self.width as f64 * 0.5,
+            self.y as f64 + self.height as f64 * 0.5,
+        ]
+    }
+
+    /// Rotation pivot (custom group pivot if set, otherwise region center).
+    pub fn effective_pivot(&self) -> [f64; 2] {
+        self.pivot.unwrap_or_else(|| self.center())
+    }
+
+    /// Exact point containment in source image coordinates (polygon-aware).
+    pub fn contains_point(&self, px: f64, py: f64) -> bool {
+        if px < self.x as f64
+            || py < self.y as f64
+            || px > (self.x + self.width) as f64
+            || py > (self.y + self.height) as f64
+        {
+            return false;
+        }
+        if self.polygon.len() < 3 {
+            return true;
+        }
+        point_in_polygon(&self.polygon, px, py)
+    }
+
+    /// Exact pixel-center containment in source pixel coordinates (polygon-aware).
+    pub fn contains_pixel(&self, x: usize, y: usize) -> bool {
+        if x < self.x || x >= self.x + self.width || y < self.y || y >= self.y + self.height {
+            return false;
+        }
+        if self.polygon.len() < 3 {
+            return true;
+        }
+        point_in_polygon(&self.polygon, x as f64 + 0.5, y as f64 + 0.5)
+    }
+}
+
+fn point_in_polygon(poly: &[[f64; 2]], px: f64, py: f64) -> bool {
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = n - 1;
+    for i in 0..n {
+        let [xi, yi] = poly[i];
+        let [xj, yj] = poly[j];
+        if ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi) {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 /// Vector curve fitting parameters shared across stamp mode and CLI (Potrace-aligned).
@@ -337,9 +510,21 @@ fn prepare_composite_with_regions(
         let rw = rx1 - rx0;
         let rh = ry1 - ry0;
         for row in 0..rh {
-            let src_start = (inner_y + row) * pw + inner_x;
-            let dst_start = (ry0 + row) * width + rx0;
-            black[dst_start..dst_start + rw].copy_from_slice(&processed[src_start..src_start + rw]);
+            let py = ry0 + row;
+            let src_row = (inner_y + row) * pw + inner_x;
+            let dst_row = py * width + rx0;
+            if region.polygon.len() < 3 {
+                black[dst_row..dst_row + rw].copy_from_slice(&processed[src_row..src_row + rw]);
+            } else {
+                for col in 0..rw {
+                    if region.contains_pixel(rx0 + col, py) {
+                        black[dst_row + col] = processed[src_row + col];
+                    }
+                }
+            }
+        }
+        if let Some(sym) = region.symmetry {
+            apply_symmetry_to_mask(&mut black, width, height, region, sym);
         }
         if collect_filtered_lums {
             let extracted_lum = filtered_crop.map(|fc| {
@@ -529,6 +714,8 @@ fn trace_mask_with_regions(
                     || r.smoothness.is_some()
                     || r.curve_complexity.is_some()
                     || r.detect_corners.is_some()
+                    || r.straighten_hv
+                    || r.rotation_deg.abs() > 1e-4
                     || r.options.threshold != base.threshold
                     || r.options.contrast != base.contrast
                     || r.options.denoise != base.denoise
@@ -548,14 +735,21 @@ fn trace_mask_with_regions(
         );
     }
 
+    let mut owner: Vec<Option<usize>> = vec![None; width * height];
     let mut base_mask = composite_mask.to_vec();
-    for &(_, r) in &custom_regions {
+    for &(reg_idx, r) in &custom_regions {
         let rx0 = r.x.min(width);
         let ry0 = r.y.min(height);
         let rx1 = r.x.saturating_add(r.width).min(width);
         let ry1 = r.y.saturating_add(r.height).min(height);
         for y in ry0..ry1 {
-            base_mask[y * width + rx0..y * width + rx1].fill(false);
+            for x in rx0..rx1 {
+                if r.contains_pixel(x, y) {
+                    let idx = y * width + x;
+                    owner[idx] = Some(reg_idx);
+                    base_mask[idx] = false;
+                }
+            }
         }
     }
 
@@ -588,6 +782,9 @@ fn trace_mask_with_regions(
         for row in 0..rh {
             for col in 0..rw {
                 let src_idx = (ry0 + row) * width + (rx0 + col);
+                if owner[src_idx] != Some(reg_idx) {
+                    continue;
+                }
                 let dst_idx = (row + PAD) * cw + (col + PAD);
                 crop_lum[dst_idx] = filtered_slice
                     .map(|fl| fl[row * rw + col])
@@ -617,14 +814,23 @@ fn trace_mask_with_regions(
             lum: &crop_lum,
             threshold: r.options.threshold,
         });
-        let geo = trace_binary_potrace_guided(
+        let mut geo = trace_binary_potrace_guided(
             cw,
             ch,
             &canvas,
             potrace_config_for(region_vec),
             region_guide,
         )?;
-        parts.push((geo, rx0 as f64 - PAD as f64, ry0 as f64 - PAD as f64));
+        let shift_x = rx0 as f64 - PAD as f64;
+        let shift_y = ry0 as f64 - PAD as f64;
+        if r.straighten_hv {
+            straighten_fitted_geometry(&mut geo);
+        }
+        if r.rotation_deg.abs() > 1e-4 {
+            let pivot = r.effective_pivot();
+            rotate_fitted_geometry(&mut geo, [pivot[0] - shift_x, pivot[1] - shift_y], r.rotation_deg);
+        }
+        parts.push((geo, shift_x, shift_y));
     }
 
     if parts.is_empty() {
@@ -731,6 +937,288 @@ pub fn merge_fitted_geometries(parts: &[(FittedGeometry, f64, f64)]) -> Result<F
     Ok(merged)
 }
 
+/// Mirror pixels inside `region` from the chosen clean half onto the opposite half.
+fn apply_symmetry_to_mask(
+    mask: &mut [bool],
+    width: usize,
+    height: usize,
+    region: &StampRegion,
+    mode: SymmetryMode,
+) {
+    let rx0 = region.x.min(width);
+    let ry0 = region.y.min(height);
+    let rx1 = region.x.saturating_add(region.width).min(width);
+    let ry1 = region.y.saturating_add(region.height).min(height);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return;
+    }
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+    let mut snapshot = vec![false; rw * rh];
+    for row in 0..rh {
+        snapshot[row * rw..(row + 1) * rw].copy_from_slice(&mask[(ry0 + row) * width + rx0..(ry0 + row) * width + rx1]);
+    }
+    let cx = rx0 as f64 + rw as f64 * 0.5;
+    let cy = ry0 as f64 + rh as f64 * 0.5;
+    for row in 0..rh {
+        let py = ry0 + row;
+        for col in 0..rw {
+            let px = rx0 + col;
+            if !region.contains_pixel(px, py) {
+                continue;
+            }
+            let (src_x, src_y) = match mode {
+                SymmetryMode::LeftToRight => {
+                    if (px as f64 + 0.5) < cx {
+                        continue;
+                    }
+                    let mx = (2.0 * cx - (px as f64 + 0.5)).floor() as isize;
+                    (mx, py as isize)
+                }
+                SymmetryMode::RightToLeft => {
+                    if (px as f64 + 0.5) >= cx {
+                        continue;
+                    }
+                    let mx = (2.0 * cx - (px as f64 + 0.5)).floor() as isize;
+                    (mx, py as isize)
+                }
+                SymmetryMode::TopToBottom => {
+                    if (py as f64 + 0.5) < cy {
+                        continue;
+                    }
+                    let my = (2.0 * cy - (py as f64 + 0.5)).floor() as isize;
+                    (px as isize, my)
+                }
+                SymmetryMode::BottomToTop => {
+                    if (py as f64 + 0.5) >= cy {
+                        continue;
+                    }
+                    let my = (2.0 * cy - (py as f64 + 0.5)).floor() as isize;
+                    (px as isize, my)
+                }
+            };
+            if src_x >= rx0 as isize && src_x < rx1 as isize && src_y >= ry0 as isize && src_y < ry1 as isize {
+                let s_row = src_y as usize - ry0;
+                let s_col = src_x as usize - rx0;
+                mask[py * width + px] = snapshot[s_row * rw + s_col];
+            }
+        }
+    }
+}
+
+/// Rotate all nodes and cubic control points in `geometry` around `center` by `angle_deg` clockwise (in image Y-down coordinates).
+pub fn rotate_fitted_geometry(geometry: &mut FittedGeometry, center: [f64; 2], angle_deg: f64) {
+    if angle_deg.abs() <= 1e-6 || geometry.nodes.is_empty() {
+        return;
+    }
+    let rad = angle_deg.to_radians();
+    let (sin, cos) = rad.sin_cos();
+    let [cx, cy] = center;
+    let rot = |x: f64, y: f64| -> (f64, f64) {
+        let dx = x - cx;
+        let dy = y - cy;
+        (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
+    };
+    for node in &mut geometry.nodes {
+        let (nx, ny) = rot(node.x, node.y);
+        node.x = nx;
+        node.y = ny;
+    }
+    for cubic in &mut geometry.cubics {
+        for i in [0, 2, 4, 6] {
+            let (nx, ny) = rot(cubic.points[i], cubic.points[i + 1]);
+            cubic.points[i] = nx;
+            cubic.points[i + 1] = ny;
+        }
+    }
+}
+
+fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
+    while parent[i] != i {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+    }
+    i
+}
+
+fn uf_union(parent: &mut [usize], a: usize, b: usize) {
+    let ra = uf_find(parent, a);
+    let rb = uf_find(parent, b);
+    if ra != rb {
+        parent[rb] = ra;
+    }
+}
+
+/// Straighten angular contours inside `geometry` to exact horizontal/vertical axes relative to the workspace.
+pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
+    let n_nodes = geometry.nodes.len();
+    if n_nodes < 3 || geometry.regions.is_empty() {
+        return;
+    }
+
+    // 1. De-skew small coherent tilt (up to +/-12 deg) so whole angular characters align orthogonally.
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for node in &geometry.nodes {
+        min_x = min_x.min(node.x);
+        min_y = min_y.min(node.y);
+        max_x = max_x.max(node.x);
+        max_y = max_y.max(node.y);
+    }
+
+    let mut total_straight_len = 0.0;
+    let mut aligned_len = 0.0;
+    let mut weighted_angle = 0.0;
+    for region in &geometry.regions {
+        for edge in &region.edges {
+            if edge[1] != 0 {
+                continue;
+            }
+            let (Some(n0), Some(n1)) = (geometry.nodes.get(edge[3] as usize), geometry.nodes.get(edge[4] as usize)) else {
+                continue;
+            };
+            let dx = n1.x - n0.x;
+            let dy = n1.y - n0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len >= 4.0 {
+                total_straight_len += len;
+                let mut angle = dy.atan2(dx).to_degrees().rem_euclid(90.0);
+                if angle > 45.0 {
+                    angle -= 90.0;
+                }
+                if angle.abs() <= 12.0 {
+                    aligned_len += len;
+                    weighted_angle += angle * len;
+                }
+            }
+        }
+    }
+    if aligned_len > 0.0 && aligned_len >= 0.35 * total_straight_len {
+        let tilt = weighted_angle / aligned_len;
+        if tilt.abs() > 0.25 && tilt.abs() <= 12.0 {
+            rotate_fitted_geometry(geometry, [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5], -tilt);
+        }
+    }
+
+    // 2. Group nearly horizontal (shared Y) and nearly vertical (shared X) edges & shallow cubics.
+    let mut parent_x: Vec<usize> = (0..n_nodes).collect();
+    let mut parent_y: Vec<usize> = (0..n_nodes).collect();
+    let mut flat_cubic_axis: Vec<u8> = vec![0; geometry.cubics.len()];
+    let tan_thresh = 14.0_f64.to_radians().tan();
+
+    for region in &geometry.regions {
+        for edge in &region.edges {
+            let u0 = edge[3] as usize;
+            let u1 = edge[4] as usize;
+            if u0 >= n_nodes || u1 >= n_nodes {
+                continue;
+            }
+            if edge[1] == 0 {
+                let dx = geometry.nodes[u1].x - geometry.nodes[u0].x;
+                let dy = geometry.nodes[u1].y - geometry.nodes[u0].y;
+                if dx.abs() >= 2.0 && dy.abs() <= tan_thresh * dx.abs() {
+                    uf_union(&mut parent_y, u0, u1);
+                } else if dy.abs() >= 2.0 && dx.abs() <= tan_thresh * dy.abs() {
+                    uf_union(&mut parent_x, u0, u1);
+                }
+            } else if edge[1] == 1 {
+                let cidx = edge[0] as usize;
+                let Some(c) = geometry.cubics.get(cidx) else {
+                    continue;
+                };
+                let [p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y] = c.points;
+                let dx = p3x - p0x;
+                let dy = p3y - p0y;
+                let chord = (dx * dx + dy * dy).sqrt();
+                if chord >= 3.0 {
+                    let d1 = ((p3x - p0x) * (p0y - c1y) - (p0x - c1x) * (p3y - p0y)).abs() / chord;
+                    let d2 = ((p3x - p0x) * (p0y - c2y) - (p0x - c2x) * (p3y - p0y)).abs() / chord;
+                    if d1 <= 0.9 && d2 <= 0.9 {
+                        if dy.abs() <= tan_thresh * dx.abs() {
+                            uf_union(&mut parent_y, u0, u1);
+                            flat_cubic_axis[cidx] = 1;
+                        } else if dx.abs() <= tan_thresh * dy.abs() {
+                            uf_union(&mut parent_x, u0, u1);
+                            flat_cubic_axis[cidx] = 2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sum_x = vec![0.0f64; n_nodes];
+    let mut cnt_x = vec![0usize; n_nodes];
+    let mut sum_y = vec![0.0f64; n_nodes];
+    let mut cnt_y = vec![0usize; n_nodes];
+    for i in 0..n_nodes {
+        let rx = uf_find(&mut parent_x, i);
+        let ry = uf_find(&mut parent_y, i);
+        sum_x[rx] += geometry.nodes[i].x;
+        cnt_x[rx] += 1;
+        sum_y[ry] += geometry.nodes[i].y;
+        cnt_y[ry] += 1;
+    }
+    let old_nodes = geometry.nodes.clone();
+    for i in 0..n_nodes {
+        let rx = uf_find(&mut parent_x, i);
+        let ry = uf_find(&mut parent_y, i);
+        if cnt_x[rx] > 1 {
+            geometry.nodes[i].x = sum_x[rx] / cnt_x[rx] as f64;
+        }
+        if cnt_y[ry] > 1 {
+            geometry.nodes[i].y = sum_y[ry] / cnt_y[ry] as f64;
+        }
+    }
+
+    for region in &geometry.regions {
+        for edge in &region.edges {
+            if edge[1] != 1 {
+                continue;
+            }
+            let cidx = edge[0] as usize;
+            let u0 = edge[3] as usize;
+            let u1 = edge[4] as usize;
+            if cidx >= geometry.cubics.len() || u0 >= n_nodes || u1 >= n_nodes {
+                continue;
+            }
+            let dx0 = geometry.nodes[u0].x - old_nodes[u0].x;
+            let dy0 = geometry.nodes[u0].y - old_nodes[u0].y;
+            let dx1 = geometry.nodes[u1].x - old_nodes[u1].x;
+            let dy1 = geometry.nodes[u1].y - old_nodes[u1].y;
+            let pts = &mut geometry.cubics[cidx].points;
+            pts[0] = geometry.nodes[u0].x;
+            pts[1] = geometry.nodes[u0].y;
+            pts[6] = geometry.nodes[u1].x;
+            pts[7] = geometry.nodes[u1].y;
+            match flat_cubic_axis[cidx] {
+                1 => {
+                    let y = geometry.nodes[u0].y;
+                    pts[2] = pts[0] + (pts[6] - pts[0]) / 3.0;
+                    pts[3] = y;
+                    pts[4] = pts[0] + 2.0 * (pts[6] - pts[0]) / 3.0;
+                    pts[5] = y;
+                }
+                2 => {
+                    let x = geometry.nodes[u0].x;
+                    pts[2] = x;
+                    pts[3] = pts[1] + (pts[7] - pts[1]) / 3.0;
+                    pts[4] = x;
+                    pts[5] = pts[1] + 2.0 * (pts[7] - pts[1]) / 3.0;
+                }
+                _ => {
+                    pts[2] += dx0;
+                    pts[3] += dy0;
+                    pts[4] += dx1;
+                    pts[5] += dy1;
+                }
+            }
+        }
+    }
+}
+
 /// Render traced black vector geometry into straight BGRA pixels (for fast GPU preview or PNG export).
 pub fn render_stamp_vector_bgra(
     width: usize,
@@ -739,11 +1227,26 @@ pub fn render_stamp_vector_bgra(
     scale: f64,
     transparent_bg: bool,
 ) -> Result<(usize, usize, Vec<u8>), String> {
+    render_stamp_vector_bgra_with_color(width, height, geometry, scale, transparent_bg, [0, 0, 0])
+}
+
+/// Render traced stamp vector geometry with a custom RGB fill color into straight BGRA pixels.
+pub fn render_stamp_vector_bgra_with_color(
+    width: usize,
+    height: usize,
+    geometry: &FittedGeometry,
+    scale: f64,
+    transparent_bg: bool,
+    fill_rgb: [u8; 3],
+) -> Result<(usize, usize, Vec<u8>), String> {
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     let mut input = VectorOutputInput::new(geometry, width as i64, height as i64);
     input.layout = Layout::Cutouts;
     let options = read_vector_output(&input, "Stamp Raster").map_err(|e| e.to_string())?;
-    let mut collector = BlackStampRasterCollector { fills: Vec::new() };
+    let mut collector = StampRasterCollector {
+        fills: Vec::new(),
+        fill_bgra: [fill_rgb[2], fill_rgb[1], fill_rgb[0], 255],
+    };
     walk_vector_output(geometry, &options, &mut collector).map_err(|e| e.to_string())?;
     let out_w = ((width as f64 * scale) + 0.5).floor().max(1.0) as i64;
     let out_h = ((height as f64 * scale) + 0.5).floor().max(1.0) as i64;
@@ -776,8 +1279,20 @@ pub fn export_stamp_transparent_png(
     geometry: Option<&FittedGeometry>,
     scale: f64,
 ) -> Result<Vec<u8>, String> {
+    export_stamp_transparent_png_with_color(width, height, binary_bgra, geometry, scale, [0, 0, 0])
+}
+
+/// Export the stamp layout as a PNG with transparent background and custom RGB ink color.
+pub fn export_stamp_transparent_png_with_color(
+    width: usize,
+    height: usize,
+    binary_bgra: Option<&[u8]>,
+    geometry: Option<&FittedGeometry>,
+    scale: f64,
+    fill_rgb: [u8; 3],
+) -> Result<Vec<u8>, String> {
     if let Some(geometry) = geometry {
-        let (out_w, out_h, bgra) = render_stamp_vector_bgra(width, height, geometry, scale, true)?;
+        let (out_w, out_h, bgra) = render_stamp_vector_bgra_with_color(width, height, geometry, scale, true, fill_rgb)?;
         return encode_png(out_w as i64, out_h as i64, &bgra, true).map_err(|e| e.to_string());
     }
     let bgra = binary_bgra.ok_or("Сначала загрузите или обработайте изображение штампа.")?;
@@ -787,7 +1302,7 @@ pub fn export_stamp_transparent_png(
     let mut transparent = Vec::with_capacity(bgra.len());
     for pixel in bgra.chunks_exact(4) {
         if pixel[0] < 128 {
-            transparent.extend_from_slice(&[0, 0, 0, 255]);
+            transparent.extend_from_slice(&[fill_rgb[2], fill_rgb[1], fill_rgb[0], 255]);
         } else {
             transparent.extend_from_slice(&[0, 0, 0, 0]);
         }
@@ -795,18 +1310,19 @@ pub fn export_stamp_transparent_png(
     encode_png(width as i64, height as i64, &transparent, true).map_err(|e| e.to_string())
 }
 
-struct BlackStampRasterCollector {
+struct StampRasterCollector {
     fills: Vec<RasterPath>,
+    fill_bgra: [u8; 4],
 }
 
-impl VectorWriter for BlackStampRasterCollector {
+impl VectorWriter for StampRasterCollector {
     type Error = VectorOutputError;
     fn accept_color(&mut self, color: &[u8; 4]) -> bool {
         color[3] > 10 && color[0] < 128 && color[1] < 128 && color[2] < 128
     }
     fn begin_shape(&mut self, _: &[u8; 4], _: bool) -> Result<(), Self::Error> {
         self.fills.push(RasterPath {
-            color: [0, 0, 0, 255],
+            color: self.fill_bgra,
             fill_rule: FillRule::EvenOdd,
             stroke: false,
             commands: Vec::new(),
@@ -1707,6 +2223,7 @@ mod tests {
             smoothness: Some(2),
             curve_complexity: Some(10),
             detect_corners: Some(true),
+            ..StampRegion::default()
         }];
         let (binary, geometry) = trace_stamp_with_regions(
             40,
@@ -1968,5 +2485,146 @@ mod tests {
             .filter(|e| e[1] == 0)
             .count();
         assert_eq!(straight_edges, 0, "default Inkscape-aligned trace of round O must not emit corner facets");
+    }
+
+    #[test]
+    fn polygon_region_masks_pixels_without_bleeding_bbox_corners() {
+        let w = 24usize;
+        let h = 24usize;
+        let mut lum = vec![255u8; w * h];
+        // Two square blocks: one at top-left (3..8, 3..8) outside triangle, one at center (10..15, 10..15) inside triangle.
+        for y in 3..8 {
+            for x in 3..8 {
+                lum[y * w + x] = 160;
+            }
+        }
+        for y in 10..15 {
+            for x in 10..15 {
+                lum[y * w + x] = 160;
+            }
+        }
+        // Triangle covering center block only, even though its bounding box overlaps top-left block's bottom-right corner.
+        let poly = vec![[9.0, 9.0], [18.0, 9.0], [12.0, 18.0]];
+        let mut opts = StampTraceOptions::default();
+        opts.threshold = 180;
+        let region = StampRegion::from_polygon(1, "Poly".into(), RegionShape::Polygon, poly, opts, w, h).unwrap();
+        let mask = prepare_mask_from_luma_with_regions(
+            w,
+            h,
+            &lum,
+            StampTraceOptions { threshold: 100, ..StampTraceOptions::default() },
+            &[region],
+        )
+        .unwrap();
+        assert!(!mask[5 * w + 5], "outside-polygon pixel inside bbox corner must keep base threshold");
+        assert!(mask[12 * w + 12], "inside-polygon pixel must use region threshold");
+    }
+
+    #[test]
+    fn straighten_hv_aligns_tilted_angular_letter_and_rotation_stays_isolated() {
+        let w = 64usize;
+        let h = 48usize;
+        let mut lum = vec![255u8; w * h];
+        // Left region: slightly tilted L-shape (~5 deg) at x=6..26, y=8..38
+        let rad = 5.0_f64.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        for y in 8..38 {
+            for x in 6..26 {
+                let lx = (x as f64 - 16.0) * cos + (y as f64 - 23.0) * sin;
+                let ly = -(x as f64 - 16.0) * sin + (y as f64 - 23.0) * cos;
+                let in_v = (-7.0..=-2.0).contains(&lx) && (-11.0..=11.0).contains(&ly);
+                let in_h = (-7.0..=7.0).contains(&lx) && (6.0..=11.0).contains(&ly);
+                if in_v || in_h {
+                    lum[y * w + x] = 0;
+                }
+            }
+        }
+        // Right untouched block at x=42..54, y=14..32
+        for y in 14..32 {
+            for x in 42..54 {
+                lum[y * w + x] = 0;
+            }
+        }
+
+        let region = StampRegion::from_polygon(
+            1,
+            "TiltedL".into(),
+            RegionShape::Rect,
+            vec![[3.0, 5.0], [30.0, 5.0], [30.0, 42.0], [3.0, 42.0]],
+            StampTraceOptions::default(),
+            w,
+            h,
+        )
+        .unwrap();
+        let mut reg_straight = region.clone();
+        reg_straight.straighten_hv = true;
+        reg_straight.rotation_deg = 15.0;
+
+        let (_, geo) = trace_luma_with_regions(
+            w,
+            h,
+            &lum,
+            StampTraceOptions::default(),
+            StampVectorOptions::default(),
+            &[reg_straight],
+        )
+        .unwrap();
+        assert!(geo.regions.len() >= 2, "must preserve both outside untouched block and rotated region");
+    }
+
+    #[test]
+    fn mirror_symmetry_reconstructs_missing_half_inside_region() {
+        let w = 24usize;
+        let h = 24usize;
+        let mut lum = vec![255u8; w * h];
+        // Left half of a vertical symmetric mark at x=6..10, y=6..18; right half empty.
+        for y in 6..18 {
+            for x in 6..10 {
+                lum[y * w + x] = 0;
+            }
+        }
+        let mut region = StampRegion::from_polygon(
+            1,
+            "Sym".into(),
+            RegionShape::Rect,
+            vec![[4.0, 4.0], [20.0, 4.0], [20.0, 20.0], [4.0, 20.0]],
+            StampTraceOptions::default(),
+            w,
+            h,
+        )
+        .unwrap();
+        region.symmetry = Some(SymmetryMode::LeftToRight);
+        let mask = prepare_mask_from_luma_with_regions(w, h, &lum, StampTraceOptions::default(), &[region]).unwrap();
+        // Mirrored across center x=12 -> x=14..18 must now be black.
+        for y in 6..18 {
+            for x in 14..18 {
+                assert!(mask[y * w + x], "right half pixel ({x},{y}) should be mirrored from left half");
+            }
+        }
+    }
+
+    #[test]
+    fn custom_stamp_color_exports_svg_pdf_and_png() {
+        let color = parse_hex_rgb("#1d4ed8").unwrap();
+        assert_eq!(color, [0x1D, 0x4E, 0xD8]);
+        assert_eq!(format_rgb_hex(color), "#1D4ED8");
+
+        let w = 16usize;
+        let h = 16usize;
+        let mut mask = vec![false; w * h];
+        for y in 4..12 {
+            for x in 4..12 {
+                mask[y * w + x] = true;
+            }
+        }
+        let geometry = crate::potrace::trace_binary_potrace(w, h, &mask, PotraceConfig::default()).unwrap();
+        let input = VectorOutputInput::new(&geometry, w as i64, h as i64);
+        let svg = crate::svg::export_stamp_svg_with_color(&input, color).unwrap();
+        assert!(svg.contains("fill=\"#1d4ed8\""));
+        let pdf = crate::pdf::export_stamp_pdf_with_color(&input, color).unwrap();
+        let pdf_txt = String::from_utf8_lossy(&pdf);
+        assert!(pdf_txt.contains(" rg\n") && !pdf_txt.contains("0 0 0 rg"));
+        let png = export_stamp_transparent_png_with_color(w, h, None, Some(&geometry), 1.0, color).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
     }
 }

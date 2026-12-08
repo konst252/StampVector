@@ -1772,6 +1772,7 @@ impl OpenVectorApp {
                         smoothness: None,
                         curve_complexity: None,
                         detect_corners: None,
+                        ..StampRegion::default()
                     };
                     self.stamp.regions.push(region);
                     self.stamp.selected_region = Some(id);

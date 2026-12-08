@@ -22,12 +22,25 @@ pub fn serialize_svg(input: &VectorOutputInput<'_>, output: &mut dyn TextOutput)
     writer.output.write("\n</svg>\n", true)
 }
 
-/// Export a monochrome stamp as one compound SVG path.
+/// Export a monochrome stamp as one compound SVG path with black (`#000000`) fill.
 pub fn export_stamp_svg(input: &VectorOutputInput<'_>) -> Result<String, VectorOutputError> {
-    collect_text(|output| serialize_stamp_svg(input, output))
+    export_stamp_svg_with_color(input, [0, 0, 0])
+}
+
+/// Export a monochrome stamp as one compound SVG path with a custom RGB fill color.
+pub fn export_stamp_svg_with_color(input: &VectorOutputInput<'_>, fill_rgb: [u8; 3]) -> Result<String, VectorOutputError> {
+    collect_text(|output| serialize_stamp_svg_with_color(input, fill_rgb, output))
 }
 
 pub fn serialize_stamp_svg(input: &VectorOutputInput<'_>, output: &mut dyn TextOutput) -> Result<(), VectorOutputError> {
+    serialize_stamp_svg_with_color(input, [0, 0, 0], output)
+}
+
+pub fn serialize_stamp_svg_with_color(
+    input: &VectorOutputInput<'_>,
+    fill_rgb: [u8; 3],
+    output: &mut dyn TextOutput,
+) -> Result<(), VectorOutputError> {
     let mut stamp_input = *input;
     stamp_input.layout = crate::export_options::Layout::Cutouts;
     stamp_input.thin_stroke = false;
@@ -35,10 +48,10 @@ pub fn serialize_stamp_svg(input: &VectorOutputInput<'_>, output: &mut dyn TextO
     output.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", true)?;
     output.write(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}pt\" height=\"{}pt\" viewBox=\"0 0 {} {}\">\n",
         options.output_width, options.output_height, options.width, options.height), false)?;
-    let has_black = stamp_input.geometry.regions.iter().any(|r| r.bgra[3] > 10 && r.bgra[0] < 128 && r.bgra[1] < 128 && r.bgra[2] < 128);
-    if has_black {
+    let has_ink = stamp_input.geometry.regions.iter().any(|r| r.bgra[3] > 10 && r.bgra[0] < 128 && r.bgra[1] < 128 && r.bgra[2] < 128);
+    if has_ink {
         let mut writer = StampSvgWriter { output, coordinates: HashMap::new(), started: false };
-        writer.output.write("<path fill=\"#000000\" fill-rule=\"evenodd\" d=\"", false)?;
+        writer.output.write(&format!("<path fill=\"#{:02x}{:02x}{:02x}\" fill-rule=\"evenodd\" d=\"", fill_rgb[0], fill_rgb[1], fill_rgb[2]), false)?;
         walk_vector_output(stamp_input.geometry, &options, &mut writer)?;
         writer.output.write("\"/>\n", false)?;
     }

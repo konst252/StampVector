@@ -9,17 +9,18 @@ use std::{
 };
 use openvector::{
     contour_fitting::FittedGeometry,
-    pdf::export_stamp_pdf,
+    pdf::export_stamp_pdf_with_color,
     pdf_input::PdfInfo,
     stamp_trace::{
-        export_stamp_transparent_png, StampRegion, StampTraceOptions, StampVectorOptions,
+        export_stamp_transparent_png_with_color, format_rgb_hex, parse_hex_rgb, RegionShape,
+        StampRegion, StampTraceOptions, StampVectorOptions, SymmetryMode, DEFAULT_STAMP_COLORS,
     },
-    svg::export_stamp_svg,
+    svg::export_stamp_svg_with_color,
     vector_output::VectorOutputInput,
 };
 use ffi::*;
 use paint::*;
-use worker::{LoadedImage, StampWorker, WorkerCommand, WorkerEvent, WM_APP_WORKER};
+use worker::{tint_mask_on_white, LoadedImage, StampWorker, WorkerCommand, WorkerEvent, WM_APP_WORKER};
 
 #[derive(Clone, Copy, Debug)]
 struct CanvasView {
@@ -143,7 +144,16 @@ struct Snapshot {
     options: StampTraceOptions,
     vector_options: StampVectorOptions,
     regions: Vec<StampRegion>,
-    selected_region: Option<u64>,
+    selected_regions: Vec<u64>,
+    fill_color: [u8; 3],
+    vector_applied: bool,
+}
+
+#[derive(Clone)]
+enum RegionDrawState {
+    Rect { pane_idx: usize, x0: i32, y0: i32, x1: i32, y1: i32 },
+    Lasso { pane_idx: usize, points: Vec<[f64; 2]> },
+    Polygon { pane_idx: usize, points: Vec<[f64; 2]>, hover: [f64; 2] },
 }
 
 struct PdfModal {
@@ -169,6 +179,7 @@ enum HitAction {
     ToggleOverlayOnlyVector,
     OverlayColor(u32),
     Tool(Tool),
+    RegionShapeMode(RegionShape),
     ZoomFit,
     Zoom100,
     ZoomStep(i32),
@@ -178,6 +189,13 @@ enum HitAction {
     DeleteRegion(u64),
     ToggleIsolateRegion,
     ZoomToRegion(u64),
+    ToggleStraightenHV,
+    RotateDelta(i32),
+    RotateReset,
+    ApplySymmetry(SymmetryMode),
+    SelectFillColor([u8; 3]),
+    EditHex,
+    ApplyVector,
     ToggleInvert,
     ToggleSubpixelSnap,
     ToggleAdvanced,
@@ -228,8 +246,13 @@ struct AppState {
     show_advanced: bool,
     regions: Vec<StampRegion>,
     next_region_id: u64,
-    selected_region: Option<u64>,
+    selected_regions: Vec<u64>,
     isolate_region_preview: bool,
+    region_shape: RegionShape,
+    fill_color: [u8; 3],
+    vector_applied: bool,
+    hex_editing: bool,
+    hex_input: String,
     history: Vec<Snapshot>,
     history_index: usize,
 
@@ -254,7 +277,7 @@ struct AppState {
     active_slider: Option<(SliderKey, i32, i32, Rect)>,
     splitter_drag: Option<(i32, i32)>,
     pan_drag: Option<(i32, i32, f64, f64)>,
-    region_drag: Option<(usize, i32, i32, i32, i32)>,
+    region_draw: Option<RegionDrawState>,
     mouse_tracking: bool,
 
     // Status & modal
@@ -278,7 +301,9 @@ impl AppState {
             options,
             vector_options,
             regions: Vec::new(),
-            selected_region: None,
+            selected_regions: Vec::new(),
+            fill_color: [0, 0, 0],
+            vector_applied: false,
         };
         Self {
             hwnd,
@@ -287,7 +312,7 @@ impl AppState {
             backbuffer: BackBuffer::new(),
             client_w: 1280,
             client_h: 800,
-            panel_width: 292,
+            panel_width: 318,
             source: None,
             result_w: 0,
             result_h: 0,
@@ -300,8 +325,13 @@ impl AppState {
             show_advanced: false,
             regions: Vec::new(),
             next_region_id: 1,
-            selected_region: None,
+            selected_regions: Vec::new(),
             isolate_region_preview: false,
+            region_shape: RegionShape::Rect,
+            fill_color: [0, 0, 0],
+            vector_applied: false,
+            hex_editing: false,
+            hex_input: "#000000".into(),
             history: vec![initial],
             history_index: 0,
             view: CanvasView::default(),
@@ -322,7 +352,7 @@ impl AppState {
             active_slider: None,
             splitter_drag: None,
             pan_drag: None,
-            region_drag: None,
+            region_draw: None,
             mouse_tracking: false,
             pdf_modal: None,
             status: "Готово".into(),
@@ -333,12 +363,33 @@ impl AppState {
         }
     }
 
+    fn is_selected(&self, id: u64) -> bool {
+        self.selected_regions.contains(&id)
+    }
+
+    fn primary_selected(&self) -> Option<u64> {
+        self.selected_regions.last().copied()
+    }
+
+    fn active_preview_color(&self) -> [u8; 3] {
+        if self.vector_applied { self.fill_color } else { [0, 0, 0] }
+    }
+
+    fn refresh_preview_colors(&mut self) {
+        if let Some(mask) = &self.vector_mask {
+            let color = self.active_preview_color();
+            self.result_bgra = Some(Arc::new(tint_mask_on_white(mask, color)));
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
         Snapshot {
             options: self.options,
             vector_options: self.vector_options,
             regions: self.regions.clone(),
-            selected_region: self.selected_region,
+            selected_regions: self.selected_regions.clone(),
+            fill_color: self.fill_color,
+            vector_applied: self.vector_applied,
         }
     }
 
@@ -356,18 +407,34 @@ impl AppState {
     }
 
     fn apply_snapshot(&mut self, snap: Snapshot) {
+        let needs_trace = self.options != snap.options
+            || self.vector_options != snap.vector_options
+            || self.regions != snap.regions;
         self.options = snap.options;
         self.vector_options = snap.vector_options;
         self.regions = snap.regions;
-        self.selected_region = snap.selected_region;
-        if self.selected_region.is_none() {
+        self.selected_regions = snap.selected_regions;
+        self.fill_color = snap.fill_color;
+        self.hex_input = format_rgb_hex(self.fill_color);
+        self.vector_applied = snap.vector_applied;
+        if self.selected_regions.is_empty() {
             self.isolate_region_preview = false;
         }
-        self.request_trace(true);
+        if needs_trace {
+            self.request_trace(true);
+        } else {
+            self.refresh_preview_colors();
+            self.status_error = false;
+            self.status = if self.vector_applied {
+                format!("Применено · {}", format_rgb_hex(self.fill_color))
+            } else {
+                "Отмена применения вектора".into()
+            };
+        }
     }
 
     fn active_options(&self) -> (StampTraceOptions, f64, f64, f64, bool) {
-        if let Some(id) = self.selected_region {
+        if let Some(id) = self.primary_selected() {
             if let Some(r) = self.regions.iter().find(|r| r.id == id) {
                 return (
                     r.options,
@@ -405,8 +472,13 @@ impl AppState {
             self.overlay_opacity = (val.clamp(0, 100) as f32) / 100.0;
             return;
         }
-        if let Some(id) = self.selected_region {
-            if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
+        if !self.selected_regions.is_empty() {
+            let mut matched = false;
+            for r in &mut self.regions {
+                if !self.selected_regions.contains(&r.id) {
+                    continue;
+                }
+                matched = true;
                 match key {
                     SliderKey::Threshold => r.options.threshold = val.clamp(0, 255) as u8,
                     SliderKey::MinPixels => r.options.minimum_component_pixels = val.clamp(0, 100) as usize,
@@ -416,6 +488,8 @@ impl AppState {
                     SliderKey::Thickness => r.options.thickness_pixels = val.clamp(-16, 16),
                     SliderKey::OverlayOpacity => {}
                 }
+            }
+            if matched {
                 return;
             }
         }
@@ -556,7 +630,8 @@ impl AppState {
             return;
         };
         let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
-        match export_stamp_svg(&input)
+        let fill_rgb = self.active_preview_color();
+        match export_stamp_svg_with_color(&input, fill_rgb)
             .map_err(|e| e.to_string())
             .and_then(|svg| {
                 std::fs::write(&out_path, svg).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
@@ -600,7 +675,8 @@ impl AppState {
             return;
         };
         let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
-        match export_stamp_pdf(&input)
+        let fill_rgb = self.active_preview_color();
+        match export_stamp_pdf_with_color(&input, fill_rgb)
             .map_err(|e| e.to_string())
             .and_then(|pdf| {
                 std::fs::write(&out_path, pdf).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
@@ -637,8 +713,9 @@ impl AppState {
         ) else {
             return;
         };
+        let fill_rgb = self.active_preview_color();
         let export_res = if let Some(geo) = &self.geometry {
-            export_stamp_transparent_png(src.width, src.height, None, Some(geo), 1.0)
+            export_stamp_transparent_png_with_color(src.width, src.height, None, Some(geo), 1.0, fill_rgb)
         } else {
             openvector::stamp_trace::prepare_mask_from_luma_with_regions(
                 src.width,
@@ -653,7 +730,7 @@ impl AppState {
                     let v = if b { 0 } else { 255 };
                     bgra.extend_from_slice(&[v, v, v, 255]);
                 }
-                export_stamp_transparent_png(src.width, src.height, Some(&bgra), None, 1.0)
+                export_stamp_transparent_png_with_color(src.width, src.height, Some(&bgra), None, 1.0, fill_rgb)
             })
         };
         match export_res.and_then(|png| {
@@ -731,8 +808,10 @@ impl AppState {
                 }
                 WorkerEvent::Loaded { image } => {
                     self.regions.clear();
-                    self.selected_region = None;
+                    self.selected_regions.clear();
                     self.isolate_region_preview = false;
+                    self.vector_applied = false;
+                    self.hex_editing = false;
                     self.next_region_id = 1;
                     self.history = vec![self.snapshot()];
                     self.history_index = 0;
@@ -765,7 +844,12 @@ impl AppState {
                     }
                     self.result_w = result_w;
                     self.result_h = result_h;
-                    self.result_bgra = Some(result_bgra);
+                    let tinted = if self.vector_applied && self.fill_color != [0, 0, 0] {
+                        Arc::new(tint_mask_on_white(&mask, self.fill_color))
+                    } else {
+                        result_bgra
+                    };
+                    self.result_bgra = Some(tinted);
                     self.vector_mask = Some(mask);
                     if let Some(geo) = geometry {
                         self.geometry = Some(geo);
@@ -810,7 +894,84 @@ impl AppState {
         }
     }
 
+    fn screen_to_img(&self, pane_idx: usize, sx: i32, sy: i32) -> [f64; 2] {
+        let vp = self.pane_bounds[pane_idx.min(self.pane_count.saturating_sub(1))];
+        [
+            ((sx - vp.x) as f64 - self.view.origin_x) / self.view.zoom,
+            ((sy - vp.y) as f64 - self.view.origin_y) / self.view.zoom,
+        ]
+    }
+
+    fn toggle_select_region_id(&mut self, id: u64, multi: bool) {
+        if multi {
+            if let Some(pos) = self.selected_regions.iter().position(|&x| x == id) {
+                self.selected_regions.remove(pos);
+            } else {
+                self.selected_regions.push(id);
+            }
+        } else {
+            self.selected_regions = vec![id];
+        }
+        if self.selected_regions.is_empty() {
+            self.isolate_region_preview = false;
+        }
+    }
+
+    fn delete_selected_regions(&mut self) {
+        if self.selected_regions.is_empty() {
+            return;
+        }
+        self.regions.retain(|r| !self.selected_regions.contains(&r.id));
+        self.selected_regions.clear();
+        self.isolate_region_preview = false;
+        self.push_history();
+        self.request_trace(true);
+    }
+
+    fn finish_polygon_region(&mut self, shape: RegionShape, points: Vec<[f64; 2]>) {
+        let Some(src) = &self.source else {
+            return;
+        };
+        let simplified = if shape == RegionShape::Lasso && points.len() > 8 {
+            simplify_polyline(&points, 1.2)
+        } else {
+            points
+        };
+        let id = self.next_region_id;
+        let name = match shape {
+            RegionShape::Rect => format!("Область {id}"),
+            RegionShape::Lasso => format!("Лассо {id}"),
+            RegionShape::Polygon => format!("Полигон {id}"),
+        };
+        if let Some(region) = StampRegion::from_polygon(id, name, shape, simplified, self.options, src.width, src.height) {
+            self.next_region_id += 1;
+            self.regions.push(region);
+            self.selected_regions = vec![id];
+            self.push_history();
+            self.request_trace(true);
+        }
+    }
+
+    fn commit_hex_input(&mut self) {
+        self.hex_editing = false;
+        if let Some(rgb) = parse_hex_rgb(&self.hex_input) {
+            self.fill_color = rgb;
+            self.hex_input = format_rgb_hex(rgb);
+            if self.vector_applied {
+                self.refresh_preview_colors();
+                self.push_history();
+                self.status_error = false;
+                self.status = format!("Цвет заливки: {}", self.hex_input);
+            }
+        } else {
+            self.hex_input = format_rgb_hex(self.fill_color);
+        }
+    }
+
     fn execute_action(&mut self, action: HitAction) {
+        if !matches!(action, HitAction::EditHex) && self.hex_editing {
+            self.commit_hex_input();
+        }
         match action {
             HitAction::Open => self.open_dialog(),
             HitAction::Paste => self.paste_from_clipboard(),
@@ -850,7 +1011,12 @@ impl AppState {
             }
             HitAction::Tool(t) => {
                 self.tool = t;
-                self.region_drag = None;
+                self.region_draw = None;
+            }
+            HitAction::RegionShapeMode(shape) => {
+                self.region_shape = shape;
+                self.tool = Tool::SelectRegion;
+                self.region_draw = None;
             }
             HitAction::ZoomFit => self.fit(),
             HitAction::Zoom100 => {
@@ -873,16 +1039,18 @@ impl AppState {
             HitAction::SetPathStrokeWidth(width) => {
                 self.path_stroke_width = width.clamp(1, 2);
             }
-            HitAction::SelectRegion(id) => {
-                self.selected_region = id;
-                if id.is_none() {
-                    self.isolate_region_preview = false;
-                }
+            HitAction::SelectRegion(None) => {
+                self.selected_regions.clear();
+                self.isolate_region_preview = false;
+            }
+            HitAction::SelectRegion(Some(id)) => {
+                let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+                self.toggle_select_region_id(id, ctrl);
             }
             HitAction::DeleteRegion(id) => {
                 self.regions.retain(|r| r.id != id);
-                if self.selected_region == Some(id) {
-                    self.selected_region = None;
+                self.selected_regions.retain(|&x| x != id);
+                if self.selected_regions.is_empty() {
                     self.isolate_region_preview = false;
                 }
                 self.push_history();
@@ -904,10 +1072,105 @@ impl AppState {
                     self.view.origin_y = self.view.area_h * 0.5 - rcy * scale;
                 }
             }
+            HitAction::ToggleStraightenHV => {
+                if !self.selected_regions.is_empty() {
+                    let all_on = self
+                        .regions
+                        .iter()
+                        .filter(|r| self.selected_regions.contains(&r.id))
+                        .all(|r| r.straighten_hv);
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            r.straighten_hv = !all_on;
+                        }
+                    }
+                    self.push_history();
+                    self.request_trace(true);
+                }
+            }
+            HitAction::RotateDelta(delta) => {
+                if !self.selected_regions.is_empty() {
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for r in self.regions.iter().filter(|r| self.selected_regions.contains(&r.id)) {
+                        min_x = min_x.min(r.x as f64);
+                        min_y = min_y.min(r.y as f64);
+                        max_x = max_x.max((r.x + r.width) as f64);
+                        max_y = max_y.max((r.y + r.height) as f64);
+                    }
+                    let group_pivot = [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5];
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            if r.pivot.is_none() || r.rotation_deg.abs() <= 1e-4 {
+                                r.pivot = Some(group_pivot);
+                            }
+                            r.rotation_deg = (r.rotation_deg + delta as f64).clamp(-180.0, 180.0);
+                        }
+                    }
+                    self.push_history();
+                    self.request_trace(true);
+                }
+            }
+            HitAction::RotateReset => {
+                if !self.selected_regions.is_empty() {
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            r.rotation_deg = 0.0;
+                            r.pivot = None;
+                        }
+                    }
+                    self.push_history();
+                    self.request_trace(true);
+                }
+            }
+            HitAction::ApplySymmetry(mode) => {
+                if !self.selected_regions.is_empty() {
+                    let all_same = self
+                        .regions
+                        .iter()
+                        .filter(|r| self.selected_regions.contains(&r.id))
+                        .all(|r| r.symmetry == Some(mode));
+                    let next = if all_same { None } else { Some(mode) };
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            r.symmetry = next;
+                        }
+                    }
+                    self.push_history();
+                    self.request_trace(true);
+                }
+            }
+            HitAction::SelectFillColor(rgb) => {
+                self.fill_color = rgb;
+                self.hex_input = format_rgb_hex(rgb);
+                if self.vector_applied {
+                    self.refresh_preview_colors();
+                    self.push_history();
+                    self.status_error = false;
+                    self.status = format!("Цвет заливки: {}", self.hex_input);
+                }
+            }
+            HitAction::EditHex => {
+                self.hex_editing = true;
+                self.hex_input = format_rgb_hex(self.fill_color);
+            }
+            HitAction::ApplyVector => {
+                if self.geometry.is_some() {
+                    self.vector_applied = true;
+                    self.refresh_preview_colors();
+                    self.push_history();
+                    self.status_error = false;
+                    self.status = format!("Вектор применён · {}", format_rgb_hex(self.fill_color));
+                }
+            }
             HitAction::ToggleInvert => {
-                if let Some(id) = self.selected_region {
-                    if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
-                        r.options.invert = !r.options.invert;
+                if !self.selected_regions.is_empty() {
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            r.options.invert = !r.options.invert;
+                        }
                     }
                 } else {
                     self.options.invert = !self.options.invert;
@@ -916,10 +1179,12 @@ impl AppState {
                 self.request_trace(true);
             }
             HitAction::ToggleSubpixelSnap => {
-                if let Some(id) = self.selected_region {
-                    if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
-                        let cur = r.subpixel_snap.unwrap_or(self.vector_options.subpixel_snap);
-                        r.subpixel_snap = Some(!cur);
+                if !self.selected_regions.is_empty() {
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            let cur = r.subpixel_snap.unwrap_or(self.vector_options.subpixel_snap);
+                            r.subpixel_snap = Some(!cur);
+                        }
                     }
                 } else {
                     self.vector_options.subpixel_snap = !self.vector_options.subpixel_snap;
@@ -954,11 +1219,19 @@ impl AppState {
                 }
             }
             HitAction::ResetSettings => {
-                if let Some(id) = self.selected_region {
-                    if let Some(r) = self.regions.iter_mut().find(|r| r.id == id) {
-                        r.options = self.options;
-                        r.alphamax = None;
-                        r.opttolerance = None;
+                if !self.selected_regions.is_empty() {
+                    for r in &mut self.regions {
+                        if self.selected_regions.contains(&r.id) {
+                            r.options = self.options;
+                            r.alphamax = None;
+                            r.opttolerance = None;
+                            r.smooth_max_step = None;
+                            r.subpixel_snap = None;
+                            r.straighten_hv = false;
+                            r.rotation_deg = 0.0;
+                            r.pivot = None;
+                            r.symmetry = None;
+                        }
                     }
                 } else {
                     self.options = StampTraceOptions {
@@ -967,6 +1240,9 @@ impl AppState {
                         ..StampTraceOptions::default()
                     };
                     self.vector_options = StampVectorOptions::default();
+                    self.fill_color = [0, 0, 0];
+                    self.hex_input = "#000000".into();
+                    self.vector_applied = false;
                 }
                 self.push_history();
                 self.request_trace(true);
@@ -1218,11 +1494,11 @@ impl AppState {
             }
         }
 
-        // Isolate selected region dimming + region borders
+        // Isolate selected region dimming + region borders (rect, lasso, or polygon)
         {
             let buf = self.backbuffer.pixels_mut();
             if self.isolate_region_preview {
-                if let Some(r) = self.selected_region.and_then(|id| self.regions.iter().find(|x| x.id == id)) {
+                if let Some(r) = self.primary_selected().and_then(|id| self.regions.iter().find(|x| x.id == id)) {
                     let rx0 = (vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32).max(vp.x);
                     let ry0 = (vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32).max(vp.y);
                     let rx1 = (vp.x + (self.view.origin_x + (r.x + r.width) as f64 * self.view.zoom).round() as i32).min(vp.right());
@@ -1234,25 +1510,96 @@ impl AppState {
                 }
             }
             for r in &self.regions {
-                let sel = self.selected_region == Some(r.id);
-                let rx = vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32;
-                let ry = vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32;
-                let rw = ((r.width as f64) * self.view.zoom).round() as i32;
-                let rh = ((r.height as f64) * self.view.zoom).round() as i32;
-                if rx < vp.right() && ry < vp.bottom() && rx + rw > vp.x && ry + rh > vp.y {
-                    stroke_rect(buf, bw, bh, Rect::new(rx, ry, rw.max(2), rh.max(2)), 2, if sel { ACCENT } else { 0x64748b });
+                let sel = self.is_selected(r.id);
+                if r.polygon.len() < 3 {
+                    let rx = vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32;
+                    let ry = vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32;
+                    let rw = ((r.width as f64) * self.view.zoom).round() as i32;
+                    let rh = ((r.height as f64) * self.view.zoom).round() as i32;
+                    if rx < vp.right() && ry < vp.bottom() && rx + rw > vp.x && ry + rh > vp.y {
+                        stroke_rect(buf, bw, bh, Rect::new(rx, ry, rw.max(2), rh.max(2)), 2, if sel { ACCENT } else { 0x64748b });
+                    }
                 }
             }
-            if let Some((_, x0, y0, x1, y1)) = self.region_drag {
-                let dr = Rect::new(x0.min(x1), y0.min(y1), (x1 - x0).abs(), (y1 - y0).abs());
-                fill_alpha_rect(buf, bw, bh, dr, ACCENT, 0.14);
-                stroke_rect(buf, bw, bh, dr, 2, ACCENT);
+            if let Some(RegionDrawState::Rect { pane_idx: d_pane, x0, y0, x1, y1 }) = &self.region_draw {
+                if *d_pane == pane_idx {
+                    let dr = Rect::new((*x0).min(*x1), (*y0).min(*y1), (x1 - x0).abs(), (y1 - y0).abs());
+                    fill_alpha_rect(buf, bw, bh, dr, ACCENT, 0.14);
+                    stroke_rect(buf, bw, bh, dr, 2, ACCENT);
+                }
             }
+        }
+
+        // Vector polylines for Lasso / Polygon regions, plus pivot crosshair & live draw previews
+        for r in &self.regions {
+            if r.polygon.len() >= 3 {
+                let sel = self.is_selected(r.id);
+                let screen_pts: Vec<POINT> = r
+                    .polygon
+                    .iter()
+                    .map(|&[ix, iy]| POINT {
+                        x: vp.x + (self.view.origin_x + ix * self.view.zoom).round() as i32,
+                        y: vp.y + (self.view.origin_y + iy * self.view.zoom).round() as i32,
+                    })
+                    .collect();
+                paint_polyline(mem_dc, vp, &screen_pts, true, if sel { ACCENT } else { 0x64748b }, 2);
+            }
+        }
+        if !self.selected_regions.is_empty() {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for r in self.regions.iter().filter(|r| self.is_selected(r.id)) {
+                min_x = min_x.min(r.x as f64);
+                min_y = min_y.min(r.y as f64);
+                max_x = max_x.max((r.x + r.width) as f64);
+                max_y = max_y.max((r.y + r.height) as f64);
+            }
+            let cx = vp.x + (self.view.origin_x + (min_x + max_x) * 0.5 * self.view.zoom).round() as i32;
+            let cy = vp.y + (self.view.origin_y + (min_y + max_y) * 0.5 * self.view.zoom).round() as i32;
+            paint_crosshair(mem_dc, vp, cx, cy, 0xf59e0b);
+        }
+        match &self.region_draw {
+            Some(RegionDrawState::Lasso { pane_idx: d_pane, points }) if *d_pane == pane_idx => {
+                let screen_pts: Vec<POINT> = points
+                    .iter()
+                    .map(|&[ix, iy]| POINT {
+                        x: vp.x + (self.view.origin_x + ix * self.view.zoom).round() as i32,
+                        y: vp.y + (self.view.origin_y + iy * self.view.zoom).round() as i32,
+                    })
+                    .collect();
+                paint_polyline(mem_dc, vp, &screen_pts, true, ACCENT, 2);
+            }
+            Some(RegionDrawState::Polygon { pane_idx: d_pane, points, hover }) if *d_pane == pane_idx => {
+                let mut screen_pts: Vec<POINT> = points
+                    .iter()
+                    .map(|&[ix, iy]| POINT {
+                        x: vp.x + (self.view.origin_x + ix * self.view.zoom).round() as i32,
+                        y: vp.y + (self.view.origin_y + iy * self.view.zoom).round() as i32,
+                    })
+                    .collect();
+                screen_pts.push(POINT {
+                    x: vp.x + (self.view.origin_x + hover[0] * self.view.zoom).round() as i32,
+                    y: vp.y + (self.view.origin_y + hover[1] * self.view.zoom).round() as i32,
+                });
+                paint_polyline(mem_dc, vp, &screen_pts, false, ACCENT, 2);
+                let buf = self.backbuffer.pixels_mut();
+                for (i, &[ix, iy]) in points.iter().enumerate() {
+                    let sx = vp.x + (self.view.origin_x + ix * self.view.zoom).round() as i32;
+                    let sy = vp.y + (self.view.origin_y + iy * self.view.zoom).round() as i32;
+                    if vp.contains(sx, sy) {
+                        fill_rect(buf, bw, bh, Rect::new(sx - 3, sy - 3, 7, 7), if i == 0 { 0xf59e0b } else { 0xffffff });
+                        stroke_rect(buf, bw, bh, Rect::new(sx - 3, sy - 3, 7, 7), 1, ACCENT);
+                    }
+                }
+            }
+            _ => {}
         }
 
         // Region badges text
         for r in &self.regions {
-            let sel = self.selected_region == Some(r.id);
+            let sel = self.is_selected(r.id);
             let rx = vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32;
             let ry = vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32;
             if vp.contains(rx.max(vp.x), (ry - 10).max(vp.y)) {
@@ -1332,39 +1679,44 @@ impl AppState {
         let hw = (pw - 6) / 2;
         self.draw_btn(next_id, hover, Rect::new(x, y, hw, 26), "Рука", true, self.tool == Tool::Pan, false, HitAction::Tool(Tool::Pan));
         self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 26), "Область", self.source.is_some(), self.tool == Tool::SelectRegion, false, HitAction::Tool(Tool::SelectRegion));
-        y += 30;
-        self.draw_btn(next_id, hover, Rect::new(x, y, hw, 26), "Вписать", self.source.is_some(), false, false, HitAction::ZoomFit);
-        self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 26), "1:1", self.source.is_some(), false, false, HitAction::Zoom100);
-        y += 30;
+        y += 29;
+        let sw3 = (pw - 8) / 3;
+        self.draw_btn(next_id, hover, Rect::new(x, y, sw3, 24), "Прям.", self.source.is_some(), self.tool == Tool::SelectRegion && self.region_shape == RegionShape::Rect, false, HitAction::RegionShapeMode(RegionShape::Rect));
+        self.draw_btn(next_id, hover, Rect::new(x + sw3 + 4, y, sw3, 24), "Лассо", self.source.is_some(), self.tool == Tool::SelectRegion && self.region_shape == RegionShape::Lasso, false, HitAction::RegionShapeMode(RegionShape::Lasso));
+        self.draw_btn(next_id, hover, Rect::new(x + (sw3 + 4) * 2, y, pw - (sw3 + 4) * 2, 24), "Полигон", self.source.is_some(), self.tool == Tool::SelectRegion && self.region_shape == RegionShape::Polygon, false, HitAction::RegionShapeMode(RegionShape::Polygon));
+        y += 28;
+        self.draw_btn(next_id, hover, Rect::new(x, y, hw, 25), "Вписать", self.source.is_some(), false, false, HitAction::ZoomFit);
+        self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 25), "1:1", self.source.is_some(), false, false, HitAction::Zoom100);
+        y += 29;
         self.draw_btn(next_id, hover, Rect::new(x, y, 32, 24), "-", self.source.is_some(), false, false, HitAction::ZoomStep(-1));
         let zoom_pct = if self.source.is_some() { format!("{:.0}%", self.fit_relative_zoom() * 100.0) } else { "—".into() };
         draw_text(mem_dc, self.fonts.mono, Rect::new(x + 34, y, pw - 68, 24), &zoom_pct, MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         self.draw_btn(next_id, hover, Rect::new(x + pw - 32, y, 32, 24), "+", self.source.is_some(), false, false, HitAction::ZoomStep(1));
-        y += 29;
-        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 26), "Показать контуры", self.geometry.is_some(), self.show_paths, false, HitAction::ToggleShowPaths);
-        y += 29;
+        y += 28;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 25), "Показать контуры", self.geometry.is_some(), self.show_paths, false, HitAction::ToggleShowPaths);
+        y += 28;
         self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "1 пикс.", self.geometry.is_some(), self.path_stroke_width == 1, false, HitAction::SetPathStrokeWidth(1));
         self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "2 пикс.", self.geometry.is_some(), self.path_stroke_width == 2, false, HitAction::SetPathStrokeWidth(2));
-        y += 32;
+        y += 30;
 
-        draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (ТЕКСТ / ЛОГО)", MUTED, DT_LEFT | DT_SINGLELINE);
-        y += 20;
-        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 25), "Весь макет", true, self.selected_region.is_none(), false, HitAction::SelectRegion(None));
-        y += 29;
+        draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (CTRL+КЛИК)", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 19;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 24), "Весь макет", true, self.selected_regions.is_empty(), false, HitAction::SelectRegion(None));
+        y += 27;
 
-        let max_y = self.client_h - FOOTER_H - 34;
+        let max_y = self.client_h - FOOTER_H - 32;
         let regions = self.regions.clone();
         for r in regions {
-            if y + 26 > max_y {
+            if y + 25 > max_y {
                 break;
             }
-            let sel = self.selected_region == Some(r.id);
-            self.draw_btn(next_id, hover, Rect::new(x, y, pw - 28, 24), &r.name, true, sel, false, HitAction::SelectRegion(Some(r.id)));
-            self.draw_btn(next_id, hover, Rect::new(x + pw - 24, y, 24, 24), "×", true, false, false, HitAction::DeleteRegion(r.id));
-            y += 28;
+            let sel = self.is_selected(r.id);
+            self.draw_btn(next_id, hover, Rect::new(x, y, pw - 28, 23), &r.name, true, sel, false, HitAction::SelectRegion(Some(r.id)));
+            self.draw_btn(next_id, hover, Rect::new(x + pw - 24, y, 24, 23), "×", true, false, false, HitAction::DeleteRegion(r.id));
+            y += 26;
         }
-        if let Some(sel_id) = self.selected_region {
-            if y + 26 <= self.client_h - FOOTER_H - 6 {
+        if let Some(sel_id) = self.primary_selected() {
+            if y + 25 <= self.client_h - FOOTER_H - 4 {
                 self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "Фокус", true, self.isolate_region_preview, false, HitAction::ToggleIsolateRegion);
                 self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "Найти", true, false, false, HitAction::ZoomToRegion(sel_id));
             }
@@ -1375,29 +1727,32 @@ impl AppState {
         let mem_dc = self.backbuffer.mem_dc;
         let rx = self.client_w - self.panel_width + 12;
         let pw = self.panel_width - 24;
-        let mut y = HEADER_H + 10;
+        let mut y = HEADER_H + 8;
 
-        let panel_title = self
-            .selected_region
-            .and_then(|id| self.regions.iter().find(|r| r.id == id))
-            .map(|r| format!("Область: {}", r.name))
-            .unwrap_or_else(|| "Параметры макета".into());
+        let panel_title = if self.selected_regions.len() > 1 {
+            format!("Выбрано областей: {}", self.selected_regions.len())
+        } else if let Some(r) = self.primary_selected().and_then(|id| self.regions.iter().find(|r| r.id == id)) {
+            format!("Область: {}", r.name)
+        } else {
+            "Параметры макета".into()
+        };
         draw_text(mem_dc, self.fonts.bold, Rect::new(rx, y, pw - 74, 20), &panel_title, TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         if let Some(src) = &self.source {
             let dims = format!("{}×{}", src.width, src.height);
             draw_text(mem_dc, self.fonts.mono, Rect::new(rx + pw - 72, y, 72, 20), &dims, MUTED, DT_RIGHT | DT_SINGLELINE);
         }
-        y += 26;
+        y += 22;
 
-        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ТРАССИРОВКА (КАК В INKSCAPE)", MUTED, DT_LEFT | DT_SINGLELINE);
-        y += 20;
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 15), "ТРАССИРОВКА (КАК В INKSCAPE)", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 17;
 
         let (opts, alphamax, opttol, smooth_step, subpixel_snap) = self.active_options();
         let thr_val = format!("{:.3}", opts.threshold as f64 / 255.0).replace('.', ",");
         y = self.draw_slider(next_id, hover, rx, y, pw, "Порог яркости", &thr_val, SliderKey::Threshold, 0, 255, 2);
 
-        y = self.draw_checkbox(next_id, hover, rx, y, pw, "Обратить изображение", opts.invert, HitAction::ToggleInvert);
-        y = self.draw_checkbox(next_id, hover, rx, y, pw, "Точная граница (субпикс.)", subpixel_snap, HitAction::ToggleSubpixelSnap);
+        let hw = (pw - 6) / 2;
+        self.draw_checkbox(next_id, hover, rx, y, hw, "Обратить", opts.invert, HitAction::ToggleInvert);
+        y = self.draw_checkbox(next_id, hover, rx + hw + 6, y, pw - hw - 6, "Субпикс.", subpixel_snap, HitAction::ToggleSubpixelSnap);
 
         let alp_val = format!("{alphamax:.2}").replace('.', ",");
         y = self.draw_slider(next_id, hover, rx, y, pw, "Сглаживание углов", &alp_val, SliderKey::Alphamax, 0, 134, 5);
@@ -1410,8 +1765,8 @@ impl AppState {
         y = self.draw_slider(next_id, hover, rx, y, pw, "Толщина линий", &thk_val, SliderKey::Thickness, -16, 16, 1);
 
         let adv_label = if self.show_advanced { "Дополнительно (скрыть) ▾" } else { "Дополнительно ▸" };
-        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 24), adv_label, true, self.show_advanced, false, HitAction::ToggleAdvanced);
-        y += 30;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 22), adv_label, true, self.show_advanced, false, HitAction::ToggleAdvanced);
+        y += 26;
 
         if self.show_advanced {
             let spk_val = format!("{}", opts.minimum_component_pixels);
@@ -1421,26 +1776,106 @@ impl AppState {
             y = self.draw_slider(next_id, hover, rx, y, pw, "Оптимизация", &opt_val, SliderKey::Opttolerance, 0, 100, 2);
         }
 
-        y += 6;
-        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ПРАВКИ", MUTED, DT_LEFT | DT_SINGLELINE);
-        y += 20;
-        let hw = (pw - 6) / 2;
+        // ─── GEOMETRY TOOLS (selected regions only) ───
+        y += 2;
+        let has_sel = !self.selected_regions.is_empty();
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 15), "ГЕОМЕТРИЯ ВЫДЕЛЕННЫХ ОБЛАСТЕЙ", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 17;
+        let straight_on = has_sel && self.regions.iter().filter(|r| self.is_selected(r.id)).all(|r| r.straighten_hv);
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 24), "Выпрямить контуры (H/V)", has_sel, straight_on, false, HitAction::ToggleStraightenHV);
+        y += 27;
+
+        let rot_deg = self
+            .primary_selected()
+            .and_then(|id| self.regions.iter().find(|r| r.id == id))
+            .map(|r| r.rotation_deg)
+            .unwrap_or(0.0);
+        let rot_txt = if rot_deg.abs() < 0.05 { "0°".into() } else { format!("{rot_deg:+.0}°") };
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, 56, 24), "Поворот:", if has_sel { TEXT } else { MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let rx0 = rx + 58;
+        let rw_rem = pw - 58;
+        let bw4 = (rw_rem - 42 - 16) / 4;
+        self.draw_btn(next_id, hover, Rect::new(rx0, y, bw4, 24), "-5°", has_sel, false, false, HitAction::RotateDelta(-5));
+        self.draw_btn(next_id, hover, Rect::new(rx0 + bw4 + 3, y, bw4, 24), "-1°", has_sel, false, false, HitAction::RotateDelta(-1));
+        draw_text(mem_dc, self.fonts.mono, Rect::new(rx0 + (bw4 + 3) * 2, y, 40, 24), &rot_txt, if has_sel { TEXT } else { MUTED }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(rx0 + (bw4 + 3) * 2 + 42, y, bw4, 24), "+1°", has_sel, false, false, HitAction::RotateDelta(1));
+        let reset_x = rx0 + (bw4 + 3) * 3 + 42;
+        self.draw_btn(next_id, hover, Rect::new(reset_x, y, (rx + pw - reset_x).max(26), 24), "0°", has_sel && rot_deg.abs() > 0.05, false, false, HitAction::RotateReset);
+        y += 27;
+
+        let sym_mode = self.primary_selected().and_then(|id| self.regions.iter().find(|r| r.id == id)).and_then(|r| r.symmetry);
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, 66, 24), "Симметрия:", if has_sel { TEXT } else { MUTED }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        let sx0 = rx + 68;
+        let sw4 = (pw - 68 - 9) / 4;
+        self.draw_btn(next_id, hover, Rect::new(sx0, y, sw4, 24), "Л→П", has_sel, sym_mode == Some(SymmetryMode::LeftToRight), false, HitAction::ApplySymmetry(SymmetryMode::LeftToRight));
+        self.draw_btn(next_id, hover, Rect::new(sx0 + sw4 + 3, y, sw4, 24), "П→Л", has_sel, sym_mode == Some(SymmetryMode::RightToLeft), false, HitAction::ApplySymmetry(SymmetryMode::RightToLeft));
+        self.draw_btn(next_id, hover, Rect::new(sx0 + (sw4 + 3) * 2, y, sw4, 24), "В→Н", has_sel, sym_mode == Some(SymmetryMode::TopToBottom), false, HitAction::ApplySymmetry(SymmetryMode::TopToBottom));
+        self.draw_btn(next_id, hover, Rect::new(sx0 + (sw4 + 3) * 3, y, (rx + pw) - (sx0 + (sw4 + 3) * 3), 24), "Н→В", has_sel, sym_mode == Some(SymmetryMode::BottomToTop), false, HitAction::ApplySymmetry(SymmetryMode::BottomToTop));
+        y += 30;
+
+        // ─── APPLY VECTOR & COLOR FILL ───
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 15), "ВЕКТОР И ЗАЛИВКА", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 17;
+        {
+            let bw_buf = self.backbuffer.width;
+            let bh_buf = self.backbuffer.height;
+            for (i, &(rgb, _, _)) in DEFAULT_STAMP_COLORS.iter().enumerate() {
+                let col_u32 = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
+                let sr = Rect::new(rx + (i as i32) * 28, y, 24, 22);
+                let active = self.fill_color == rgb;
+                let hovered = hover == Some(*next_id);
+                {
+                    let buf = self.backbuffer.pixels_mut();
+                    rounded_rect(buf, bw_buf, bh_buf, sr, 4.0, col_u32, Some(if active { 0xffffff } else if hovered { MUTED } else { CONTROL_BORDER }));
+                }
+                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::SelectFillColor(rgb), enabled: true, cursor: IDC_HAND });
+                *next_id += 1;
+            }
+            let hex_x = rx + 5 * 28 + 4;
+            let hex_rect = Rect::new(hex_x, y, (rx + pw - hex_x).max(70), 22);
+            let hex_hovered = hover == Some(*next_id);
+            {
+                let buf = self.backbuffer.pixels_mut();
+                rounded_rect(
+                    buf,
+                    bw_buf,
+                    bh_buf,
+                    hex_rect,
+                    4.0,
+                    CONTROL,
+                    Some(if self.hex_editing { ACCENT } else if hex_hovered { MUTED } else { CONTROL_BORDER }),
+                );
+            }
+            self.hits.push(HitItem { id: *next_id, rect: hex_rect, action: HitAction::EditHex, enabled: true, cursor: IDC_HAND });
+            *next_id += 1;
+            let hex_label = if self.hex_editing { format!("{}|", self.hex_input) } else { self.hex_input.clone() };
+            draw_text(mem_dc, self.fonts.mono, hex_rect, &hex_label, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        y += 26;
+        let apply_label = if self.vector_applied {
+            format!("✓ Применено ({}) · обновить", format_rgb_hex(self.fill_color))
+        } else {
+            "Применить вектор к объекту".into()
+        };
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), &apply_label, self.geometry.is_some(), self.vector_applied, !self.vector_applied, HitAction::ApplyVector);
+        y += 33;
+
+        // ─── UNDO / EXPORT ───
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 15), "ПРАВКИ И ГОТОВЫЙ МАКЕТ", MUTED, DT_LEFT | DT_SINGLELINE);
+        y += 17;
         let can_undo = self.history_index > 0;
         let can_redo = self.history_index + 1 < self.history.len();
-        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 26), "Отменить", can_undo, false, false, HitAction::Undo);
-        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 26), "Повторить", can_redo, false, false, HitAction::Redo);
-        y += 30;
-        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 26), "Сбросить", true, false, false, HitAction::ResetSettings);
-        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 26), "К оригиналу", can_undo, false, false, HitAction::RestoreOriginal);
-        y += 36;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 24), "Отменить (Ctrl+Я)", can_undo, false, false, HitAction::Undo);
+        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 24), "Повторить", can_redo, false, false, HitAction::Redo);
+        y += 27;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 24), "Сбросить", true, false, false, HitAction::ResetSettings);
+        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 24), "К оригиналу", can_undo, false, false, HitAction::RestoreOriginal);
+        y += 29;
 
-        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), "ГОТОВЫЙ МАКЕТ", MUTED, DT_LEFT | DT_SINGLELINE);
-        y += 20;
-        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 30), "Сохранить SVG", self.geometry.is_some(), false, true, HitAction::SaveSvg);
-        y += 34;
-        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), "Сохранить PDF", self.geometry.is_some(), false, false, HitAction::SavePdf);
-        y += 32;
-        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), "Сохранить PNG (прозр.)", self.source.is_some(), false, false, HitAction::SavePng);
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), "Сохранить SVG", self.geometry.is_some(), false, true, HitAction::SaveSvg);
+        y += 31;
+        self.draw_btn(next_id, hover, Rect::new(rx, y, hw, 26), "Сохранить PDF", self.geometry.is_some(), false, false, HitAction::SavePdf);
+        self.draw_btn(next_id, hover, Rect::new(rx + hw + 6, y, hw, 26), "PNG (прозр.)", self.source.is_some(), false, false, HitAction::SavePng);
     }
 
     fn paint_pdf_modal(&mut self, next_id: &mut u32, hover: Option<u32>) {
@@ -1597,20 +2032,20 @@ impl AppState {
         draw_text(mem_dc, self.fonts.mono, Rect::new(x + w - 68, y + 1, 46, 20), value_text, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         self.draw_btn(next_id, hover, Rect::new(x + w - 20, y + 1, 20, 20), "+", true, false, false, HitAction::StepOption(key, step));
 
-        let track_r = Rect::new(x, y + 25, w, 16);
+        let track_r = Rect::new(x, y + 22, w, 14);
         let val = self.slider_value(key).clamp(min, max);
         let frac = if max > min { (val - min) as f32 / (max - min) as f32 } else { 0.0 };
         let fill_w = ((w - 8) as f32 * frac).round() as i32;
         let thumb_cx = x as f32 + 4.0 + (w - 8) as f32 * frac;
-        let thumb_cy = y as f32 + 33.0;
+        let thumb_cy = y as f32 + 29.0;
         let bw = self.backbuffer.width;
         let bh = self.backbuffer.height;
         let hovered = hover == Some(*next_id) || self.active_slider.is_some_and(|(k, ..)| k == key);
         {
             let buf = self.backbuffer.pixels_mut();
-            rounded_rect(buf, bw, bh, Rect::new(x, y + 31, w, 4), 2.0, BORDER, None);
+            rounded_rect(buf, bw, bh, Rect::new(x, y + 27, w, 4), 2.0, BORDER, None);
             if fill_w > 0 {
-                rounded_rect(buf, bw, bh, Rect::new(x, y + 31, fill_w + 4, 4), 2.0, ACCENT, None);
+                rounded_rect(buf, bw, bh, Rect::new(x, y + 27, fill_w + 4, 4), 2.0, ACCENT, None);
             }
             circle_aa(buf, bw, bh, thumb_cx, thumb_cy, if hovered { 7.0 } else { 6.0 }, ACCENT, Some(0xffffff));
         }
@@ -1622,7 +2057,7 @@ impl AppState {
             cursor: IDC_HAND,
         });
         *next_id += 1;
-        y + 46
+        y + 41
     }
 }
 
@@ -1963,6 +2398,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 }
                 return 0;
             }
+            if app.hex_editing {
+                let clicked_hex = app.hits.iter().rev().find(|h| h.enabled && h.rect.contains(x, y)).is_some_and(|h| h.action == HitAction::EditHex);
+                if !clicked_hex {
+                    app.commit_hex_input();
+                    app.invalidate();
+                }
+            }
 
             if let Some(hit) = app.hits.iter().rev().find(|h| h.enabled && h.rect.contains(x, y)) {
                 let action = hit.action.clone();
@@ -1984,7 +2426,45 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     HitAction::CanvasPane(pane_idx) => {
                         if app.source.is_some() {
                             if app.tool == Tool::SelectRegion {
-                                app.region_drag = Some((pane_idx, x, y, x, y));
+                                let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+                                let pt = app.screen_to_img(pane_idx, x, y);
+                                match app.region_shape {
+                                    RegionShape::Rect => {
+                                        app.region_draw = Some(RegionDrawState::Rect { pane_idx, x0: x, y0: y, x1: x, y1: y });
+                                    }
+                                    RegionShape::Lasso => {
+                                        app.region_draw = Some(RegionDrawState::Lasso { pane_idx, points: vec![pt] });
+                                    }
+                                    RegionShape::Polygon => {
+                                        if ctrl && app.region_draw.is_none() {
+                                            if let Some(hit_id) = app.regions.iter().rev().find(|r| r.contains_point(pt[0], pt[1])).map(|r| r.id) {
+                                                app.toggle_select_region_id(hit_id, true);
+                                            }
+                                        } else {
+                                            let mut close_pts: Option<Vec<[f64; 2]>> = None;
+                                            match &mut app.region_draw {
+                                                Some(RegionDrawState::Polygon { pane_idx: dp, points, .. }) if *dp == pane_idx => {
+                                                    let first = points[0];
+                                                    let dist_screen = (pt[0] - first[0]).hypot(pt[1] - first[1]) * app.view.zoom;
+                                                    if points.len() >= 3 && dist_screen <= 10.0 {
+                                                        close_pts = Some(std::mem::take(points));
+                                                    } else if let Some(&last) = points.last() {
+                                                        if (pt[0] - last[0]).hypot(pt[1] - last[1]) * app.view.zoom >= 3.0 {
+                                                            points.push(pt);
+                                                        }
+                                                    }
+                                                }
+                                                _ => {
+                                                    app.region_draw = Some(RegionDrawState::Polygon { pane_idx, points: vec![pt], hover: pt });
+                                                }
+                                            }
+                                            if let Some(pts) = close_pts {
+                                                app.region_draw = None;
+                                                app.finish_polygon_region(RegionShape::Polygon, pts);
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
                                 app.pan_drag = Some((x, y, app.view.origin_x, app.view.origin_y));
                             }
@@ -1993,6 +2473,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     }
                     other => app.execute_action(other),
                 }
+            }
+            0
+        }
+        WM_LBUTTONDBLCLK => {
+            if let Some(RegionDrawState::Polygon { points, .. }) = app.region_draw.take() {
+                if points.len() >= 3 {
+                    app.finish_polygon_region(RegionShape::Polygon, points);
+                }
+                app.invalidate();
             }
             0
         }
@@ -2047,10 +2536,37 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 app.invalidate();
                 return 0;
             }
-            if let Some((pane_idx, sx, sy, _, _)) = app.region_drag {
-                app.region_drag = Some((pane_idx, sx, sy, x, y));
-                app.invalidate();
-                return 0;
+            match &mut app.region_draw {
+                Some(RegionDrawState::Rect { x1, y1, .. }) => {
+                    *x1 = x;
+                    *y1 = y;
+                    app.invalidate();
+                    return 0;
+                }
+                Some(RegionDrawState::Lasso { pane_idx, points }) => {
+                    let vp = app.pane_bounds[(*pane_idx).min(app.pane_count.saturating_sub(1))];
+                    let pt = [
+                        ((x - vp.x) as f64 - app.view.origin_x) / app.view.zoom,
+                        ((y - vp.y) as f64 - app.view.origin_y) / app.view.zoom,
+                    ];
+                    if let Some(&last) = points.last() {
+                        if (pt[0] - last[0]).hypot(pt[1] - last[1]) * app.view.zoom >= 3.0 {
+                            points.push(pt);
+                            app.invalidate();
+                        }
+                    }
+                    return 0;
+                }
+                Some(RegionDrawState::Polygon { pane_idx, hover, .. }) => {
+                    let vp = app.pane_bounds[(*pane_idx).min(app.pane_count.saturating_sub(1))];
+                    *hover = [
+                        ((x - vp.x) as f64 - app.view.origin_x) / app.view.zoom,
+                        ((y - vp.y) as f64 - app.view.origin_y) / app.view.zoom,
+                    ];
+                    app.invalidate();
+                    return 0;
+                }
+                None => {}
             }
 
             let next_hover = app
@@ -2088,45 +2604,75 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 }
             }
             app.pan_drag = None;
-            if let Some((pane_idx, x0, y0, x1, y1)) = app.region_drag.take() {
-                if let Some(src) = &app.source {
-                    let vp = app.pane_bounds[pane_idx.min(app.pane_count - 1)];
-                    let ix0 = ((x0.min(x1) - vp.x) as f64 - app.view.origin_x) / app.view.zoom;
-                    let iy0 = ((y0.min(y1) - vp.y) as f64 - app.view.origin_y) / app.view.zoom;
-                    let ix1 = ((x0.max(x1) - vp.x) as f64 - app.view.origin_x) / app.view.zoom;
-                    let iy1 = ((y0.max(y1) - vp.y) as f64 - app.view.origin_y) / app.view.zoom;
-                    let rx = ix0.floor().clamp(0.0, src.width as f64) as usize;
-                    let ry = iy0.floor().clamp(0.0, src.height as f64) as usize;
-                    let rx2 = ix1.ceil().clamp(0.0, src.width as f64) as usize;
-                    let ry2 = iy1.ceil().clamp(0.0, src.height as f64) as usize;
-                    let rw = rx2.saturating_sub(rx);
-                    let rh = ry2.saturating_sub(ry);
-                    if rw >= 8 && rh >= 8 {
-                        let id = app.next_region_id;
-                        app.next_region_id += 1;
-                        app.regions.push(StampRegion {
-                            id,
-                            name: format!("Область {id}"),
-                            x: rx,
-                            y: ry,
-                            width: rw,
-                            height: rh,
-                            options: app.options,
-                            alphamax: Some(app.vector_options.alphamax),
-                            opttolerance: Some(app.vector_options.opttolerance),
-                            smooth_max_step: Some(app.vector_options.smooth_max_step),
-                            subpixel_snap: Some(app.vector_options.subpixel_snap),
-                            smoothness: None,
-                            curve_complexity: None,
-                            detect_corners: None,
-                        });
-                        app.selected_region = Some(id);
-                        app.tool = Tool::Pan;
-                        app.push_history();
-                        app.request_trace(true);
+            if matches!(app.region_draw, Some(RegionDrawState::Rect { .. } | RegionDrawState::Lasso { .. })) {
+                let draw_done = app.region_draw.take();
+                let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
+                match draw_done {
+                    Some(RegionDrawState::Rect { pane_idx, x0, y0, x1, y1 }) => {
+                        if (x1 - x0).abs() < 6 && (y1 - y0).abs() < 6 {
+                            let pt = app.screen_to_img(pane_idx, x1, y1);
+                            if let Some(hit_id) = app.regions.iter().rev().find(|r| r.contains_point(pt[0], pt[1])).map(|r| r.id) {
+                                app.toggle_select_region_id(hit_id, ctrl);
+                            } else if !ctrl {
+                                app.selected_regions.clear();
+                                app.isolate_region_preview = false;
+                            }
+                        } else if let Some(src) = &app.source {
+                            let vp = app.pane_bounds[pane_idx.min(app.pane_count - 1)];
+                            let ix0 = ((x0.min(x1) - vp.x) as f64 - app.view.origin_x) / app.view.zoom;
+                            let iy0 = ((y0.min(y1) - vp.y) as f64 - app.view.origin_y) / app.view.zoom;
+                            let ix1 = ((x0.max(x1) - vp.x) as f64 - app.view.origin_x) / app.view.zoom;
+                            let iy1 = ((y0.max(y1) - vp.y) as f64 - app.view.origin_y) / app.view.zoom;
+                            let rx = ix0.floor().clamp(0.0, src.width as f64) as usize;
+                            let ry = iy0.floor().clamp(0.0, src.height as f64) as usize;
+                            let rx2 = ix1.ceil().clamp(0.0, src.width as f64) as usize;
+                            let ry2 = iy1.ceil().clamp(0.0, src.height as f64) as usize;
+                            let rw = rx2.saturating_sub(rx);
+                            let rh = ry2.saturating_sub(ry);
+                            if rw >= 6 && rh >= 6 {
+                                let id = app.next_region_id;
+                                app.next_region_id += 1;
+                                app.regions.push(StampRegion {
+                                    id,
+                                    name: format!("Область {id}"),
+                                    x: rx,
+                                    y: ry,
+                                    width: rw,
+                                    height: rh,
+                                    options: app.options,
+                                    ..StampRegion::default()
+                                });
+                                app.selected_regions = vec![id];
+                                app.push_history();
+                                app.request_trace(true);
+                            }
+                        }
+                        app.invalidate();
                     }
+                    Some(RegionDrawState::Lasso { points, .. }) => {
+                        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+                        for &[px, py] in &points {
+                            min_x = min_x.min(px);
+                            min_y = min_y.min(py);
+                            max_x = max_x.max(px);
+                            max_y = max_y.max(py);
+                        }
+                        if points.len() < 3 || ((max_x - min_x) * app.view.zoom < 6.0 && (max_y - min_y) * app.view.zoom < 6.0) {
+                            if let Some(&pt) = points.first() {
+                                if let Some(hit_id) = app.regions.iter().rev().find(|r| r.contains_point(pt[0], pt[1])).map(|r| r.id) {
+                                    app.toggle_select_region_id(hit_id, ctrl);
+                                } else if !ctrl {
+                                    app.selected_regions.clear();
+                                    app.isolate_region_preview = false;
+                                }
+                            }
+                        } else {
+                            app.finish_polygon_region(RegionShape::Lasso, points);
+                        }
+                        app.invalidate();
+                    }
+                    _ => {}
                 }
-                app.invalidate();
             }
             0
         }
@@ -2165,14 +2711,72 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             unsafe { DragFinish(hdrop) };
             0
         }
+        WM_CHAR => {
+            if app.hex_editing {
+                if let Some(ch) = char::from_u32(wparam as u32) {
+                    if ch.is_ascii_hexdigit() && app.hex_input.len() < 7 {
+                        if !app.hex_input.starts_with('#') {
+                            app.hex_input.insert(0, '#');
+                        }
+                        app.hex_input.push(ch.to_ascii_uppercase());
+                        app.invalidate();
+                    } else if ch == '#' && app.hex_input.is_empty() {
+                        app.hex_input.push('#');
+                        app.invalidate();
+                    }
+                }
+            }
+            0
+        }
         WM_KEYDOWN => {
             let vk = wparam as i32;
             let ctrl = unsafe { GetKeyState(VK_CONTROL) } < 0;
             let shift = unsafe { GetKeyState(VK_SHIFT) } < 0;
             if vk == VK_ESCAPE {
-                if app.pdf_modal.take().is_some() || app.region_drag.take().is_some() {
+                if app.hex_editing {
+                    app.hex_editing = false;
+                    app.hex_input = format_rgb_hex(app.fill_color);
+                    app.invalidate();
+                    return 0;
+                }
+                if app.pdf_modal.take().is_some() || app.region_draw.take().is_some() {
                     app.invalidate();
                 }
+                return 0;
+            }
+            if vk == VK_RETURN {
+                if app.hex_editing {
+                    app.commit_hex_input();
+                    app.invalidate();
+                    return 0;
+                }
+                if let Some(RegionDrawState::Polygon { points, .. }) = app.region_draw.take() {
+                    if points.len() >= 3 {
+                        app.finish_polygon_region(RegionShape::Polygon, points);
+                    }
+                    app.invalidate();
+                    return 0;
+                }
+            }
+            if vk == VK_BACK {
+                if app.hex_editing {
+                    app.hex_input.pop();
+                    app.invalidate();
+                    return 0;
+                }
+                if let Some(RegionDrawState::Polygon { points, .. }) = &mut app.region_draw {
+                    if points.len() > 1 {
+                        points.pop();
+                    } else {
+                        app.region_draw = None;
+                    }
+                    app.invalidate();
+                    return 0;
+                }
+            }
+            if vk == VK_DELETE && !app.hex_editing && app.pdf_modal.is_none() {
+                app.delete_selected_regions();
+                app.invalidate();
                 return 0;
             }
             if ctrl {
@@ -2180,7 +2784,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                     0x4F /* O */ => app.execute_action(HitAction::Open),
                     0x56 /* V */ => app.execute_action(HitAction::Paste),
                     0x53 /* S */ => app.execute_action(HitAction::SaveSvg),
-                    0x5A /* Z */ => app.execute_action(if shift { HitAction::Redo } else { HitAction::Undo }),
+                    0x5A /* Z / Я */ => app.execute_action(if shift { HitAction::Redo } else { HitAction::Undo }),
                     0x59 /* Y */ => app.execute_action(HitAction::Redo),
                     _ => {}
                 }
@@ -2222,7 +2826,7 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
 
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(wnd_proc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -2319,4 +2923,52 @@ pub fn run_smoke(input: &Path, output: &Path) -> Result<(), String> {
     let vec_in = VectorOutputInput::new(&geometry, decoded.width as i64, decoded.height as i64);
     let svg = export_stamp_svg(&vec_in).map_err(|e| e.to_string())?;
     std::fs::write(output, svg).map_err(|e| format!("Ошибка записи {}: {e}", output.display()))
+}
+
+fn simplify_polyline(points: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+    if points.len() <= 4 {
+        return points.to_vec();
+    }
+    fn rdp(pts: &[[f64; 2]], eps: f64, out: &mut Vec<[f64; 2]>) {
+        if pts.len() <= 2 {
+            out.push(pts[0]);
+            return;
+        }
+        let a = pts[0];
+        let b = pts[pts.len() - 1];
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        let len = (dx * dx + dy * dy).sqrt();
+        let mut max_d = -1.0f64;
+        let mut idx = 0usize;
+        for (i, &p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+            let d = if len <= 1e-6 {
+                (p[0] - a[0]).hypot(p[1] - a[1])
+            } else {
+                ((dy * p[0] - dx * p[1] + b[0] * a[1] - b[1] * a[0]).abs()) / len
+            };
+            if d > max_d {
+                max_d = d;
+                idx = i;
+            }
+        }
+        if max_d > eps {
+            rdp(&pts[..=idx], eps, out);
+            rdp(&pts[idx..], eps, out);
+        } else {
+            out.push(a);
+        }
+    }
+    let mut out = Vec::with_capacity(points.len());
+    rdp(points, eps, &mut out);
+    if let Some(&last) = points.last() {
+        if out.last().copied() != Some(last) {
+            out.push(last);
+        }
+    }
+    if out.len() >= 3 {
+        out
+    } else {
+        points.to_vec()
+    }
 }

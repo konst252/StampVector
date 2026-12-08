@@ -21,6 +21,11 @@ pub fn export_pdf(input: &VectorOutputInput<'_>) -> Result<Vec<u8>, VectorOutput
 
 /// Export a monochrome stamp as pure black vector PDF paths (even-odd `f*`, transparent background).
 pub fn export_stamp_pdf(input: &VectorOutputInput<'_>) -> Result<Vec<u8>, VectorOutputError> {
+    export_stamp_pdf_with_color(input, [0, 0, 0])
+}
+
+/// Export a monochrome stamp as vector PDF paths with a custom RGB fill color (even-odd `f*`, transparent background).
+pub fn export_stamp_pdf_with_color(input: &VectorOutputInput<'_>, fill_rgb: [u8; 3]) -> Result<Vec<u8>, VectorOutputError> {
     struct Collector(Vec<u8>);
     impl TextOutput for Collector {
         fn write(&mut self, text: &str, _: bool) -> Result<(), VectorOutputError> {
@@ -32,11 +37,19 @@ pub fn export_stamp_pdf(input: &VectorOutputInput<'_>) -> Result<Vec<u8>, Vector
         }
     }
     let mut output = Collector(Vec::new());
-    serialize_stamp_pdf(input, &mut output)?;
+    serialize_stamp_pdf_with_color(input, fill_rgb, &mut output)?;
     Ok(output.0)
 }
 
 pub fn serialize_stamp_pdf(input: &VectorOutputInput<'_>, output: &mut dyn TextOutput) -> Result<(), VectorOutputError> {
+    serialize_stamp_pdf_with_color(input, [0, 0, 0], output)
+}
+
+pub fn serialize_stamp_pdf_with_color(
+    input: &VectorOutputInput<'_>,
+    fill_rgb: [u8; 3],
+    output: &mut dyn TextOutput,
+) -> Result<(), VectorOutputError> {
     let mut stamp_input = *input;
     stamp_input.layout = crate::export_options::Layout::Cutouts;
     stamp_input.thin_stroke = false;
@@ -55,11 +68,14 @@ pub fn serialize_stamp_pdf(input: &VectorOutputInput<'_>, output: &mut dyn TextO
     writer.object(5)?;
     writer.write("<</Length 6 0 R>>\nstream\n")?;
     let content_start = writer.position;
-    let has_black = stamp_input.geometry.regions.iter().any(|r| {
+    let has_ink = stamp_input.geometry.regions.iter().any(|r| {
         r.bgra[3] > 10 && r.bgra[0] < 128 && r.bgra[1] < 128 && r.bgra[2] < 128
     });
-    if has_black {
-        writer.write("0 0 0 RG\n0 0 0 rg\n")?;
+    if has_ink {
+        let r = writer.formatter.component(fill_rgb[0]);
+        let g = writer.formatter.component(fill_rgb[1]);
+        let b = writer.formatter.component(fill_rgb[2]);
+        writer.write(&format!("{r} {g} {b} RG\n{r} {g} {b} rg\n"))?;
         let mut stamp_writer = StampPdfWriter { writer: &mut writer };
         walk_vector_output(stamp_input.geometry, &options, &mut stamp_writer)?;
     }

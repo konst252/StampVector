@@ -588,3 +588,51 @@ pub fn paint_vector_contours(
         RestoreDC(mem_dc, saved);
     }
 }
+
+pub fn paint_polyline(
+    mem_dc: HDC,
+    viewport: Rect,
+    points: &[POINT],
+    closed: bool,
+    stroke_rgb: u32,
+    stroke_width: i32,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    unsafe {
+        let saved = SaveDC(mem_dc);
+        IntersectClipRect(mem_dc, viewport.x, viewport.y, viewport.right(), viewport.bottom());
+        let pen = CreatePen(PS_SOLID, stroke_width.clamp(1, 3), colorref(stroke_rgb));
+        let old_pen = SelectObject(mem_dc, pen);
+        MoveToEx(mem_dc, points[0].x, points[0].y, std::ptr::null_mut());
+        for pt in &points[1..] {
+            LineTo(mem_dc, pt.x, pt.y);
+        }
+        if closed && points.len() >= 3 {
+            LineTo(mem_dc, points[0].x, points[0].y);
+        }
+        SelectObject(mem_dc, old_pen);
+        DeleteObject(pen);
+        RestoreDC(mem_dc, saved);
+    }
+}
+
+pub fn paint_crosshair(mem_dc: HDC, viewport: Rect, cx: i32, cy: i32, stroke_rgb: u32) {
+    if !viewport.contains(cx, cy) {
+        return;
+    }
+    unsafe {
+        let saved = SaveDC(mem_dc);
+        IntersectClipRect(mem_dc, viewport.x, viewport.y, viewport.right(), viewport.bottom());
+        let pen = CreatePen(PS_SOLID, 1, colorref(stroke_rgb));
+        let old_pen = SelectObject(mem_dc, pen);
+        MoveToEx(mem_dc, cx - 7, cy, std::ptr::null_mut());
+        LineTo(mem_dc, cx + 8, cy);
+        MoveToEx(mem_dc, cx, cy - 7, std::ptr::null_mut());
+        LineTo(mem_dc, cx, cy + 8);
+        SelectObject(mem_dc, old_pen);
+        DeleteObject(pen);
+        RestoreDC(mem_dc, saved);
+    }
+}

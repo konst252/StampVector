@@ -1,5 +1,5 @@
 use crate::{Arguments,Result,read_bytes,read_json,print_json,recent_index};
-use openvector::{palette::CoreSession,image_document::{ImageDocument,TaskResult,AutomaticSelection,DocumentSnapshot},profile_palette::PaletteRuntime,saved_profiles::{SavedAdvancedProfiles,RecentBasicProfiles},settings_profile::{SettingsProfile,default_batch_profile,default_selected_profile,batch_profile_controls,apply_advanced_profile,apply_basic_profile,run_advanced_profile,run_basic_profile},batch_queue::{BatchQueue,OverwriteDecision},batch_runner::{BatchRunner,read_batch_configuration},bitmap_export::{BitmapExportInput,BitmapExportOptions,BitmapExportError,BitmapFormat},pdf_input::{is_pdf,rasterize_pdf_page},stamp_trace::{StampRegion,StampTraceOptions,StampVectorOptions,export_stamp_transparent_png,trace_stamp_with_regions},svg::export_stamp_svg,vector_output::VectorOutputInput};
+use openvector::{palette::CoreSession,image_document::{ImageDocument,TaskResult,AutomaticSelection,DocumentSnapshot},profile_palette::PaletteRuntime,saved_profiles::{SavedAdvancedProfiles,RecentBasicProfiles},settings_profile::{SettingsProfile,default_batch_profile,default_selected_profile,batch_profile_controls,apply_advanced_profile,apply_basic_profile,run_advanced_profile,run_basic_profile},batch_queue::{BatchQueue,OverwriteDecision},batch_runner::{BatchRunner,read_batch_configuration},bitmap_export::{BitmapExportInput,BitmapExportOptions,BitmapExportError,BitmapFormat},pdf_input::{is_pdf,rasterize_pdf_page},stamp_trace::{StampRegion,StampTraceOptions,StampVectorOptions,export_stamp_transparent_png_with_color,parse_hex_rgb,trace_stamp_with_regions},svg::export_stamp_svg_with_color,vector_output::VectorOutputInput};
 use serde_json::{json,Value};
 use std::{path::{Path,PathBuf,Component},io::{Write,IsTerminal},fs::OpenOptions,sync::atomic::Ordering};
 struct ProfileChoice{list:SavedAdvancedProfiles,filename:String,profile:SettingsProfile}
@@ -112,7 +112,7 @@ fn parse_f64_arg(args:&Arguments,name:&str,default:f64,min:f64,max:f64)->Result<
     Ok(v)
 }
 pub fn vectorize(args:&[String])->Result<()>{
-    let args=Arguments::parse(args,&["output","format","filename","edits","profile","profiles-file","recent-file","recent-index","scale","layout","dxf-mode","stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-adaptive-block","stamp-adaptive-bias","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing","stamp-smoothness","stamp-curve-complexity","stamp-alphamax","stamp-smooth-step","stamp-opttolerance","stamp-regions","pdf-page","pdf-dpi"],&["force","flatten","thin-stroke","compact","shrink-source","stamp","stamp-invert","stamp-preserve-details","stamp-adaptive","stamp-subpixel","no-stamp-subpixel"])?;
+    let args=Arguments::parse(args,&["output","format","filename","edits","profile","profiles-file","recent-file","recent-index","scale","layout","dxf-mode","stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-adaptive-block","stamp-adaptive-bias","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing","stamp-smoothness","stamp-curve-complexity","stamp-alphamax","stamp-smooth-step","stamp-opttolerance","stamp-regions","stamp-color","pdf-page","pdf-dpi"],&["force","flatten","thin-stroke","compact","shrink-source","stamp","stamp-invert","stamp-preserve-details","stamp-adaptive","stamp-subpixel","no-stamp-subpixel"])?;
     if args.positionals.len()!=1{return Err("Choose exactly one input image. Use vectorize --help for syntax.".into())}
     let input=&args.positionals[0];
     if input=="-"&&args.get("filename").is_none_or(str::is_empty){return Err("Binary stdin requires --filename with the source image name.".into())}
@@ -139,7 +139,7 @@ pub fn vectorize(args:&[String])->Result<()>{
     let pdf_page=parse_i32_arg(&args,"pdf-page",1,1,10000)? as usize - 1;
     let pdf_dpi=parse_i32_arg(&args,"pdf-dpi",300,72,1200)? as u32;
     let stamp_requested=args.flag("stamp")||args.flag("stamp-invert")||args.flag("stamp-preserve-details")||args.flag("stamp-adaptive")||args.flag("stamp-subpixel")||args.flag("no-stamp-subpixel")
-        ||["stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-smooth-step","stamp-regions","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing"].iter().any(|k|args.get(k).is_some());
+        ||["stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-smooth-step","stamp-regions","stamp-color","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing"].iter().any(|k|args.get(k).is_some());
     if stamp_requested{
         if bitmap.is_some()&&format!="png"{return Err("Stamp mode supports SVG, PDF and transparent PNG output.".into());}
         if bitmap.is_none()&&format!="svg"&&format!="pdf"{return Err("Stamp mode supports SVG, PDF and transparent PNG output.".into());}
@@ -173,15 +173,18 @@ pub fn vectorize(args:&[String])->Result<()>{
         let regions:Vec<StampRegion>=if let Some(path)=args.get("stamp-regions"){
             serde_json::from_value(read_json(path)?).map_err(|e|format!("Invalid --stamp-regions JSON: {e}"))?
         }else{Vec::new()};
+        let fill_rgb=if let Some(hex)=args.get("stamp-color"){
+            parse_hex_rgb(hex).ok_or_else(||format!("Invalid --stamp-color HEX value: {hex} (expected #RRGGBB)."))?
+        }else{[0,0,0]};
         let source_name=if input=="-"{args.get("filename").unwrap()}else{input};
         let (decoded,_)=source_decoded(source_name,&encoded,pdf_page,pdf_dpi)?;
         let (binary,geometry)=trace_stamp_with_regions(decoded.width,decoded.height,&decoded.bgra,stamp_options,vector_options,&regions,None)?;
         let bytes=if format=="png"{
-            export_stamp_transparent_png(binary.width,binary.height,Some(&binary.bgra),Some(&geometry),scale)?
+            export_stamp_transparent_png_with_color(binary.width,binary.height,Some(&binary.bgra),Some(&geometry),scale,fill_rgb)?
         }else if format=="pdf"{
-            openvector::pdf::export_stamp_pdf(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64)).map_err(|e|e.to_string())?
+            openvector::pdf::export_stamp_pdf_with_color(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64),fill_rgb).map_err(|e|e.to_string())?
         }else{
-            export_stamp_svg(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64)).map_err(|e|e.to_string())?.into_bytes()
+            export_stamp_svg_with_color(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64),fill_rgb).map_err(|e|e.to_string())?.into_bytes()
         };
         if let Some(output)=output{let mut options=OpenOptions::new();options.write(true);if args.flag("force"){options.create(true).truncate(true);}else{options.create_new(true);}options.open(output).and_then(|mut f|f.write_all(&bytes)).map_err(|e|e.to_string())?;}else{std::io::stdout().write_all(&bytes).map_err(|e|e.to_string())?;}
         return Ok(());

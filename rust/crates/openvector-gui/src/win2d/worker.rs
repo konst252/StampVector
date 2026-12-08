@@ -323,6 +323,12 @@ fn scale_regions_for_proxy(regions: &[StampRegion], full_w: usize, full_h: usize
             scaled.y = ((r.y as f64 * sy).floor() as usize).min(proxy_h.saturating_sub(1));
             scaled.width = ((r.width as f64 * sx).ceil() as usize).max(1);
             scaled.height = ((r.height as f64 * sy).ceil() as usize).max(1);
+            if !r.polygon.is_empty() {
+                scaled.polygon = r.polygon.iter().map(|&[px, py]| [px * sx, py * sy]).collect();
+            }
+            if let Some([px, py]) = r.pivot {
+                scaled.pivot = Some([px * sx, py * sy]);
+            }
             if r.options.thickness_pixels != 0 {
                 let thk = (r.options.thickness_pixels as f64 * sx).round() as i32;
                 scaled.options.thickness_pixels = thk.clamp(-32, 32);
@@ -439,6 +445,20 @@ fn run_trace(
         elapsed_ms: t0.elapsed().as_millis() as u64,
         contours,
     }))
+}
+
+/// Blend a monochrome ink coverage mask `(0..=255)` onto white paper with `[r, g, b]`.
+pub fn tint_mask_on_white(mask: &[u8], rgb: [u8; 3]) -> Vec<u8> {
+    let mut bgra = Vec::with_capacity(mask.len() * 4);
+    for &a in mask {
+        let cov = a as u32;
+        let inv = 255 - cov;
+        let b = ((255 * inv + rgb[2] as u32 * cov + 127) / 255) as u8;
+        let g = ((255 * inv + rgb[1] as u32 * cov + 127) / 255) as u8;
+        let r = ((255 * inv + rgb[0] as u32 * cov + 127) / 255) as u8;
+        bgra.extend_from_slice(&[b, g, r, 255]);
+    }
+    bgra
 }
 
 fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueState>, Condvar)>) {
@@ -583,7 +603,7 @@ fn fetch_latest_github_release() -> Result<Option<(String, String)>, String> {
     use super::ffi::*;
     use std::ffi::c_void;
 
-    let agent = wide("StampVector/1.1");
+    let agent = wide(&format!("StampVector/{}", env!("CARGO_PKG_VERSION")));
     let host = wide("api.github.com");
     let verb = wide("GET");
     let path = wide("/repos/konst252/StampVector/releases/latest");

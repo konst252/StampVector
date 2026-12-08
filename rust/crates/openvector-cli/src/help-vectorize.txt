@@ -45,6 +45,7 @@ Automatically convert a PNG, BMP, JPEG, GIF or TIFF image to vector paths.
       --no-stamp-subpixel          Disable grayscale subpixel edge snapping (default).
       --stamp-opttolerance <0.0..1.0>  Curve optimization tolerance (default: 0.20).
       --stamp-regions <path>       JSON array of independent StampRegion definitions.
+      --stamp-color <#RRGGBB>      Fill color for SVG/PDF/PNG stamp export (default: #000000).
       --pdf-page <n>               1-based PDF page index (default: 1).
       --pdf-dpi <72..1200>         PDF rasterization DPI (default: 300).
   -h, --help            Show this help.

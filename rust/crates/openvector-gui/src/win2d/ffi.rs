@@ -155,6 +155,7 @@ pub struct OPENFILENAMEW {
 
 pub const CS_HREDRAW: UINT = 0x0002;
 pub const CS_VREDRAW: UINT = 0x0001;
+pub const CS_DBLCLKS: UINT = 0x0008;
 pub const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
 pub const WS_VISIBLE: DWORD = 0x1000_0000;
 pub const WS_EX_ACCEPTFILES: DWORD = 0x0000_0010;
@@ -171,9 +172,11 @@ pub const WM_SETCURSOR: UINT = 0x0020;
 pub const WM_GETMINMAXINFO: UINT = 0x0024;
 pub const WM_KEYDOWN: UINT = 0x0100;
 pub const WM_KEYUP: UINT = 0x0101;
+pub const WM_CHAR: UINT = 0x0102;
 pub const WM_MOUSEMOVE: UINT = 0x0200;
 pub const WM_LBUTTONDOWN: UINT = 0x0201;
 pub const WM_LBUTTONUP: UINT = 0x0202;
+pub const WM_LBUTTONDBLCLK: UINT = 0x0203;
 pub const WM_RBUTTONDOWN: UINT = 0x0204;
 pub const WM_RBUTTONUP: UINT = 0x0205;
 pub const WM_MBUTTONDOWN: UINT = 0x0207;
@@ -186,11 +189,14 @@ pub const WM_APP: UINT = 0x8000;
 pub const TME_LEAVE: DWORD = 0x0000_0002;
 pub const HTCLIENT: isize = 1;
 
+pub const VK_BACK: i32 = 0x08;
+pub const VK_RETURN: i32 = 0x0D;
 pub const VK_SPACE: i32 = 0x20;
 pub const VK_CONTROL: i32 = 0x11;
 pub const VK_SHIFT: i32 = 0x10;
 pub const VK_MENU: i32 = 0x12;
 pub const VK_ESCAPE: i32 = 0x1B;
+pub const VK_DELETE: i32 = 0x2E;
 pub const SM_CXSCREEN: i32 = 0;
 pub const SM_CYSCREEN: i32 = 1;
 pub const GWL_USERDATA: i32 = -21;

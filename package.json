@@ -1,6 +1,6 @@
 {
   "name": "stampvector",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "StampVector — быстрая и лёгкая программа для векторизации печатей, штампов и логотипов в чистый SVG, PDF и PNG.",
   "keywords": ["stampvector", "potrace", "svg", "stamp", "vectorize", "png-to-svg"],
   "type": "module",

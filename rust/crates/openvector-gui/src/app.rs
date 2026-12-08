@@ -1022,12 +1022,12 @@ impl OpenVectorApp {
         }
         if (key.modifiers.control || key.modifiers.platform) && !key.modifiers.alt {
             if self.stamp_workspace && self.batch.is_none() {
-                if key.key == "s" { self.stamp_action(StampAction::ExportSvg, window, cx); cx.stop_propagation(); return; }
-                if key.key == "z" {
+                if key.key == "s" || key.key == "ы" { self.stamp_action(StampAction::ExportSvg, window, cx); cx.stop_propagation(); return; }
+                if key.key == "z" || key.key == "я" || key.key == "Я" {
                     let act = if key.modifiers.shift { StampAction::Redo } else { StampAction::Undo };
                     self.stamp_action(act, window, cx); cx.stop_propagation(); return;
                 }
-                if key.key == "y" { self.stamp_action(StampAction::Redo, window, cx); cx.stop_propagation(); return; }
+                if key.key == "y" || key.key == "н" { self.stamp_action(StampAction::Redo, window, cx); cx.stop_propagation(); return; }
             }
             let action = match key.key.as_str() { "o" => Some(Action::Open), "s" if self.batch.is_none() => Some(Action::Export), _ => None };
             if let Some(action) = action { self.dispatch(action, window, cx); cx.stop_propagation(); return; }
