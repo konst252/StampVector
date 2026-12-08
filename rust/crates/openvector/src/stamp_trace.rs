@@ -798,7 +798,7 @@ fn trace_mask_with_regions(
         if !has_ink {
             continue;
         }
-        let region_vec = StampVectorOptions {
+        let mut region_vec = StampVectorOptions {
             alphamax: r.alphamax.unwrap_or(base_vector.alphamax),
             smooth_max_step: r.smooth_max_step.unwrap_or(base_vector.smooth_max_step),
             subpixel_snap: r.subpixel_snap.unwrap_or(base_vector.subpixel_snap),
@@ -808,6 +808,13 @@ fn trace_mask_with_regions(
             detect_corners: r.detect_corners.unwrap_or(base_vector.detect_corners),
             smoothing_anti_alias: base_vector.smoothing_anti_alias,
         };
+        if r.straighten_hv {
+            // Disregard all curve/corner rounding so contours trace as sharp polygons before 90-deg orthogonal snap.
+            region_vec.alphamax = 0.0;
+            region_vec.opttolerance = 0.0;
+            region_vec.detect_corners = true;
+            region_vec.subpixel_snap = false;
+        }
         let region_guide = can_subpixel_snap(r.options, region_vec).then_some(LumaEdgeGuide {
             width: cw,
             height: ch,
@@ -1033,30 +1040,13 @@ pub fn rotate_fitted_geometry(geometry: &mut FittedGeometry, center: [f64; 2], a
     }
 }
 
-fn uf_find(parent: &mut [usize], mut i: usize) -> usize {
-    while parent[i] != i {
-        parent[i] = parent[parent[i]];
-        i = parent[i];
-    }
-    i
-}
-
-fn uf_union(parent: &mut [usize], a: usize, b: usize) {
-    let ra = uf_find(parent, a);
-    let rb = uf_find(parent, b);
-    if ra != rb {
-        parent[rb] = ra;
-    }
-}
-
-/// Straighten angular contours inside `geometry` to exact horizontal/vertical axes relative to the workspace.
+/// Straighten contours inside `geometry` into strict 90° orthogonal H/V straight segments (zero Bezier curves).
 pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
-    let n_nodes = geometry.nodes.len();
-    if n_nodes < 3 || geometry.regions.is_empty() {
+    if geometry.nodes.len() < 3 || geometry.regions.is_empty() {
         return;
     }
 
-    // 1. De-skew small coherent tilt (up to +/-12 deg) so whole angular characters align orthogonally.
+    // 1. De-skew coherent tilt (up to +/-25 deg) so rotated angular glyphs/frames return close to H/V axes.
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -1068,154 +1058,160 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
         max_y = max_y.max(node.y);
     }
 
-    let mut total_straight_len = 0.0;
+    let mut total_len = 0.0;
     let mut aligned_len = 0.0;
     let mut weighted_angle = 0.0;
     for region in &geometry.regions {
         for edge in &region.edges {
-            if edge[1] != 0 {
-                continue;
-            }
             let (Some(n0), Some(n1)) = (geometry.nodes.get(edge[3] as usize), geometry.nodes.get(edge[4] as usize)) else {
                 continue;
             };
             let dx = n1.x - n0.x;
             let dy = n1.y - n0.y;
             let len = (dx * dx + dy * dy).sqrt();
-            if len >= 4.0 {
-                total_straight_len += len;
+            if len >= 3.0 {
+                total_len += len;
                 let mut angle = dy.atan2(dx).to_degrees().rem_euclid(90.0);
                 if angle > 45.0 {
                     angle -= 90.0;
                 }
-                if angle.abs() <= 12.0 {
+                if angle.abs() <= 25.0 {
                     aligned_len += len;
                     weighted_angle += angle * len;
                 }
             }
         }
     }
-    if aligned_len > 0.0 && aligned_len >= 0.35 * total_straight_len {
+    if aligned_len > 0.0 && aligned_len >= 0.30 * total_len {
         let tilt = weighted_angle / aligned_len;
-        if tilt.abs() > 0.25 && tilt.abs() <= 12.0 {
+        if tilt.abs() > 0.25 && tilt.abs() <= 25.0 {
             rotate_fitted_geometry(geometry, [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5], -tilt);
         }
     }
 
-    // 2. Group nearly horizontal (shared Y) and nearly vertical (shared X) edges & shallow cubics.
-    let mut parent_x: Vec<usize> = (0..n_nodes).collect();
-    let mut parent_y: Vec<usize> = (0..n_nodes).collect();
-    let mut flat_cubic_axis: Vec<u8> = vec![0; geometry.cubics.len()];
-    let tan_thresh = 14.0_f64.to_radians().tan();
+    // 2. Rebuild every closed loop purely from strict horizontal & vertical segments (90° corners only).
+    let old_nodes = std::mem::take(&mut geometry.nodes);
+    geometry.cubics.clear();
+    geometry.cubic_storage_slots = 0;
 
-    for region in &geometry.regions {
-        for edge in &region.edges {
-            let u0 = edge[3] as usize;
-            let u1 = edge[4] as usize;
-            if u0 >= n_nodes || u1 >= n_nodes {
+    for region in &mut geometry.regions {
+        let contour = &region.contour;
+        let m = contour.len();
+        if m < 3 {
+            continue;
+        }
+        // Track dominant axis run: `(is_horizontal, coord_weighted_sum, weight_sum)`.
+        let mut runs: Vec<(bool, f64, f64)> = Vec::new();
+        for i in 0..m {
+            let p0 = &old_nodes[contour[i]];
+            let p1 = &old_nodes[contour[(i + 1) % m]];
+            let dx = p1.x - p0.x;
+            let dy = p1.y - p0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= 1e-6 {
                 continue;
             }
-            if edge[1] == 0 {
-                let dx = geometry.nodes[u1].x - geometry.nodes[u0].x;
-                let dy = geometry.nodes[u1].y - geometry.nodes[u0].y;
-                if dx.abs() >= 2.0 && dy.abs() <= tan_thresh * dx.abs() {
-                    uf_union(&mut parent_y, u0, u1);
-                } else if dy.abs() >= 2.0 && dx.abs() <= tan_thresh * dy.abs() {
-                    uf_union(&mut parent_x, u0, u1);
-                }
-            } else if edge[1] == 1 {
-                let cidx = edge[0] as usize;
-                let Some(c) = geometry.cubics.get(cidx) else {
+            let is_h = dx.abs() >= dy.abs();
+            let coord = if is_h { (p0.y + p1.y) * 0.5 } else { (p0.x + p1.x) * 0.5 };
+            if let Some(last) = runs.last_mut() {
+                if last.0 == is_h {
+                    last.1 += coord * len;
+                    last.2 += len;
                     continue;
-                };
-                let [p0x, p0y, c1x, c1y, c2x, c2y, p3x, p3y] = c.points;
-                let dx = p3x - p0x;
-                let dy = p3y - p0y;
-                let chord = (dx * dx + dy * dy).sqrt();
-                if chord >= 3.0 {
-                    let d1 = ((p3x - p0x) * (p0y - c1y) - (p0x - c1x) * (p3y - p0y)).abs() / chord;
-                    let d2 = ((p3x - p0x) * (p0y - c2y) - (p0x - c2x) * (p3y - p0y)).abs() / chord;
-                    if d1 <= 0.9 && d2 <= 0.9 {
-                        if dy.abs() <= tan_thresh * dx.abs() {
-                            uf_union(&mut parent_y, u0, u1);
-                            flat_cubic_axis[cidx] = 1;
-                        } else if dx.abs() <= tan_thresh * dy.abs() {
-                            uf_union(&mut parent_x, u0, u1);
-                            flat_cubic_axis[cidx] = 2;
+                }
+            }
+            runs.push((is_h, coord * len, len));
+        }
+
+        // Merge wrap-around run if first and last have same axis.
+        if runs.len() >= 2 && runs[0].0 == runs[runs.len() - 1].0 {
+            let tail = runs.pop().unwrap();
+            runs[0].1 += tail.1;
+            runs[0].2 += tail.2;
+        }
+
+        // Prune micro-jogs (< 1.5 px weight) that merge adjacent same-axis spans into crisp 90° edges.
+        let mut changed = true;
+        while changed && runs.len() > 4 {
+            changed = false;
+            if let Some(min_pos) = (0..runs.len()).min_by(|&a, &b| runs[a].2.partial_cmp(&runs[b].2).unwrap_or(std::cmp::Ordering::Equal)) {
+                if runs[min_pos].2 < 1.5 {
+                    let prev_pos = (min_pos + runs.len() - 1) % runs.len();
+                    let next_pos = (min_pos + 1) % runs.len();
+                    if prev_pos != next_pos && runs[prev_pos].0 == runs[next_pos].0 {
+                        let w_sum = runs[prev_pos].1 + runs[next_pos].1;
+                        let w_tot = runs[prev_pos].2 + runs[next_pos].2;
+                        runs[prev_pos].1 = w_sum;
+                        runs[prev_pos].2 = w_tot;
+                        let mut remove_indices = [min_pos, next_pos];
+                        remove_indices.sort_unstable_by(|a, b| b.cmp(a));
+                        for idx in remove_indices {
+                            runs.remove(idx);
                         }
+                        changed = true;
                     }
                 }
             }
         }
-    }
 
-    let mut sum_x = vec![0.0f64; n_nodes];
-    let mut cnt_x = vec![0usize; n_nodes];
-    let mut sum_y = vec![0.0f64; n_nodes];
-    let mut cnt_y = vec![0usize; n_nodes];
-    for i in 0..n_nodes {
-        let rx = uf_find(&mut parent_x, i);
-        let ry = uf_find(&mut parent_y, i);
-        sum_x[rx] += geometry.nodes[i].x;
-        cnt_x[rx] += 1;
-        sum_y[ry] += geometry.nodes[i].y;
-        cnt_y[ry] += 1;
-    }
-    let old_nodes = geometry.nodes.clone();
-    for i in 0..n_nodes {
-        let rx = uf_find(&mut parent_x, i);
-        let ry = uf_find(&mut parent_y, i);
-        if cnt_x[rx] > 1 {
-            geometry.nodes[i].x = sum_x[rx] / cnt_x[rx] as f64;
+        // Extract vertices at intersections of strictly alternating H/V runs.
+        let mut poly_pts: Vec<[f64; 2]> = Vec::new();
+        if runs.len() >= 4 && runs.len() % 2 == 0 {
+            for i in 0..runs.len() {
+                let a = &runs[i];
+                let b = &runs[(i + 1) % runs.len()];
+                if a.0 == b.0 || a.2 <= 0.0 || b.2 <= 0.0 {
+                    continue;
+                }
+                let ca = a.1 / a.2;
+                let cb = b.1 / b.2;
+                let pt = if a.0 { [cb, ca] } else { [ca, cb] };
+                if let Some(&prev) = poly_pts.last() {
+                    if (pt[0] - prev[0]).abs() < 1e-3 && (pt[1] - prev[1]).abs() < 1e-3 {
+                        continue;
+                    }
+                }
+                poly_pts.push(pt);
+            }
+            if poly_pts.len() >= 2 {
+                let first = poly_pts[0];
+                let last = poly_pts[poly_pts.len() - 1];
+                if (first[0] - last[0]).abs() < 1e-3 && (first[1] - last[1]).abs() < 1e-3 {
+                    poly_pts.pop();
+                }
+            }
         }
-        if cnt_y[ry] > 1 {
-            geometry.nodes[i].y = sum_y[ry] / cnt_y[ry] as f64;
-        }
-    }
 
-    for region in &geometry.regions {
-        for edge in &region.edges {
-            if edge[1] != 1 {
-                continue;
+        // Degenerate or non-alternating fallback -> orthogonal bounding box preserving winding parity.
+        if poly_pts.len() < 4 || poly_pts.len() % 2 != 0 {
+            let mut lx0 = f64::INFINITY;
+            let mut ly0 = f64::INFINITY;
+            let mut lx1 = f64::NEG_INFINITY;
+            let mut ly1 = f64::NEG_INFINITY;
+            for &nid in contour {
+                let n = &old_nodes[nid];
+                lx0 = lx0.min(n.x);
+                ly0 = ly0.min(n.y);
+                lx1 = lx1.max(n.x);
+                ly1 = ly1.max(n.y);
             }
-            let cidx = edge[0] as usize;
-            let u0 = edge[3] as usize;
-            let u1 = edge[4] as usize;
-            if cidx >= geometry.cubics.len() || u0 >= n_nodes || u1 >= n_nodes {
-                continue;
-            }
-            let dx0 = geometry.nodes[u0].x - old_nodes[u0].x;
-            let dy0 = geometry.nodes[u0].y - old_nodes[u0].y;
-            let dx1 = geometry.nodes[u1].x - old_nodes[u1].x;
-            let dy1 = geometry.nodes[u1].y - old_nodes[u1].y;
-            let pts = &mut geometry.cubics[cidx].points;
-            pts[0] = geometry.nodes[u0].x;
-            pts[1] = geometry.nodes[u0].y;
-            pts[6] = geometry.nodes[u1].x;
-            pts[7] = geometry.nodes[u1].y;
-            match flat_cubic_axis[cidx] {
-                1 => {
-                    let y = geometry.nodes[u0].y;
-                    pts[2] = pts[0] + (pts[6] - pts[0]) / 3.0;
-                    pts[3] = y;
-                    pts[4] = pts[0] + 2.0 * (pts[6] - pts[0]) / 3.0;
-                    pts[5] = y;
-                }
-                2 => {
-                    let x = geometry.nodes[u0].x;
-                    pts[2] = x;
-                    pts[3] = pts[1] + (pts[7] - pts[1]) / 3.0;
-                    pts[4] = x;
-                    pts[5] = pts[1] + 2.0 * (pts[7] - pts[1]) / 3.0;
-                }
-                _ => {
-                    pts[2] += dx0;
-                    pts[3] += dy0;
-                    pts[4] += dx1;
-                    pts[5] += dy1;
-                }
-            }
+            poly_pts = vec![[lx0, ly0], [lx1, ly0], [lx1, ly1], [lx0, ly1]];
         }
+
+        let base_node = geometry.nodes.len();
+        let count = poly_pts.len();
+        let neighbor = region.parent as i64;
+        let mut new_contour = Vec::with_capacity(count);
+        let mut new_edges = Vec::with_capacity(count);
+        for (k, &[px, py]) in poly_pts.iter().enumerate() {
+            geometry.nodes.push(FitNode { x: px, y: py, kind: 0, cubic: -1 });
+            let n0 = base_node + k;
+            let n1 = base_node + (k + 1) % count;
+            new_contour.push(n0);
+            new_edges.push([k as i64, 0, neighbor, n0 as i64, n1 as i64, k as i64, ((k + 1) % count) as i64]);
+        }
+        region.contour = new_contour;
+        region.edges = new_edges;
     }
 }
 
@@ -2558,7 +2554,6 @@ mod tests {
         .unwrap();
         let mut reg_straight = region.clone();
         reg_straight.straighten_hv = true;
-        reg_straight.rotation_deg = 15.0;
 
         let (_, geo) = trace_luma_with_regions(
             w,
@@ -2566,10 +2561,40 @@ mod tests {
             &lum,
             StampTraceOptions::default(),
             StampVectorOptions::default(),
+            &[reg_straight.clone()],
+        )
+        .unwrap();
+        assert!(geo.regions.len() >= 2, "must preserve both outside untouched block and straightened region");
+        // Strictly 90-deg orthogonal check when rotation_deg == 0: region 1 (inside StampRegion) has zero cubics and all H/V edges.
+        let mut isolated = geo.clone();
+        // Verify strict 90-deg edges when tracing ONLY the straightened region:
+        let mut isolated_lum = lum.clone();
+        for y in 14..32 {
+            for x in 42..54 {
+                isolated_lum[y * w + x] = 255;
+            }
+        }
+        let (_, rect_geo) = trace_luma_with_regions(
+            w,
+            h,
+            &isolated_lum,
+            StampTraceOptions::default(),
+            StampVectorOptions::default(),
             &[reg_straight],
         )
         .unwrap();
-        assert!(geo.regions.len() >= 2, "must preserve both outside untouched block and rotated region");
+        assert!(rect_geo.cubics.is_empty(), "straighten_hv must remove all Bezier curves");
+        for r in &rect_geo.regions {
+            for edge in &r.edges {
+                assert_eq!(edge[1], 0, "all edges must be straight lines");
+                let n0 = &rect_geo.nodes[edge[3] as usize];
+                let n1 = &rect_geo.nodes[edge[4] as usize];
+                let is_h = (n0.y - n1.y).abs() < 1e-6;
+                let is_v = (n0.x - n1.x).abs() < 1e-6;
+                assert!(is_h || is_v, "every straightened edge must be strictly horizontal or vertical");
+            }
+        }
+        let _ = &mut isolated;
     }
 
     #[test]

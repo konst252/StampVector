@@ -18,23 +18,44 @@ VIAddVersionKey /LANG=1033 "FileDescription" "StampVector installer"
 VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "StampVector / OpenVector contributors"
 
+!define MUI_FINISHPAGE_RUN "$INSTDIR\StampVector.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Запустить StampVector"
+
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "Russian"
+
+!macro CheckAndCloseRunningApp msg
+  FindWindow $0 "StampVectorWin2D" ""
+  StrCmp $0 0 +10
+    MessageBox MB_YESNO|MB_ICONQUESTION "${msg}" IDYES +2
+      Abort
+    SendMessage $0 16 0 0
+    Sleep 500
+    FindWindow $0 "StampVectorWin2D" ""
+    StrCmp $0 0 +4
+      ExecWait 'taskkill /F /IM StampVector.exe'
+      Sleep 400
+!macroend
 
 Function .onInit
   ${IfNot} ${RunningX64}
-    MessageBox MB_OK|MB_ICONSTOP "StampVector requires 64-bit Windows."
+    MessageBox MB_OK|MB_ICONSTOP "Для работы StampVector требуется 64-разрядная версия Windows."
     Abort
   ${EndIf}
   ${IfNot} ${AtLeastWin7}
-    MessageBox MB_OK|MB_ICONSTOP "StampVector requires Windows 7 or newer."
+    MessageBox MB_OK|MB_ICONSTOP "Для работы StampVector требуется Windows 7 или новее."
     Abort
   ${EndIf}
+  !insertmacro CheckAndCloseRunningApp "Программа StampVector сейчас запущена.$\r$\nЗакрыть её и продолжить установку (обновление)?"
+FunctionEnd
+
+Function un.onInit
+  !insertmacro CheckAndCloseRunningApp "Программа StampVector сейчас запущена.$\r$\nЗакрыть её и продолжить удаление?"
 FunctionEnd
 
 !macro RegisterContextExt ext
@@ -98,7 +119,7 @@ attempt:
   Sleep 100
   Goto attempt
 blocked:
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Could not remove this file:$\r$\n$0$\r$\n$\r$\nClose OpenVector or any program using the file, then choose Retry. Choose Cancel to stop uninstalling." /SD IDCANCEL IDRETRY retry
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Не удалось удалить или заменить файл:$\r$\n$0$\r$\n$\r$\nЗакройте StampVector и нажмите «Повтор», либо «Отмена» для выхода." /SD IDCANCEL IDRETRY retry
   SetErrorLevel 1
   Quit
 removed:

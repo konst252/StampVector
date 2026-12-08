@@ -40,6 +40,14 @@ pub struct LoadedImage {
     pub proxy_luma: Arc<Vec<u8>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ReleaseInfo {
+    pub tag: String,
+    pub html_url: String,
+    pub setup_url: Option<String>,
+    pub setup_name: Option<String>,
+}
+
 pub enum WorkerCommand {
     LoadFile {
         path: PathBuf,
@@ -76,6 +84,10 @@ pub enum WorkerCommand {
         trace_vectors: bool,
     },
     CheckUpdates,
+    DownloadUpdateInstaller {
+        url: String,
+        file_name: String,
+    },
     Shutdown,
 }
 
@@ -98,7 +110,8 @@ pub enum WorkerEvent {
         elapsed_ms: u64,
         contours: usize,
     },
-    UpdateChecked(Result<Option<(String, String)>, String>),
+    UpdateChecked(Result<Option<ReleaseInfo>, String>),
+    UpdateInstallerReady(Result<PathBuf, String>),
     Error(String),
 }
 
@@ -595,19 +608,22 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
             WorkerCommand::CheckUpdates => {
                 push_event(hwnd, &shared, WorkerEvent::UpdateChecked(fetch_latest_github_release()));
             }
+            WorkerCommand::DownloadUpdateInstaller { url, file_name } => {
+                push_event(hwnd, &shared, WorkerEvent::UpdateInstallerReady(download_installer_to_temp(&url, &file_name)));
+            }
         }
     }
 }
 
-fn fetch_latest_github_release() -> Result<Option<(String, String)>, String> {
+fn winhttp_get_bytes(host_str: &str, path_str: &str, headers_str: &str, max_bytes: usize, timeout_ms: i32) -> Result<Vec<u8>, String> {
     use super::ffi::*;
     use std::ffi::c_void;
 
     let agent = wide(&format!("StampVector/{}", env!("CARGO_PKG_VERSION")));
-    let host = wide("api.github.com");
+    let host = wide(host_str);
     let verb = wide("GET");
-    let path = wide("/repos/konst252/StampVector/releases/latest");
-    let headers = wide("Accept: application/vnd.github+json\r\nUser-Agent: StampVector\r\n");
+    let path = wide(path_str);
+    let headers = wide(headers_str);
 
     let mut body = Vec::new();
     unsafe {
@@ -615,11 +631,11 @@ fn fetch_latest_github_release() -> Result<Option<(String, String)>, String> {
         if session.is_null() {
             return Err("Не удалось инициализировать WinHTTP.".into());
         }
-        WinHttpSetTimeouts(session, 5000, 5000, 5000, 5000);
+        WinHttpSetTimeouts(session, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
         let connect = WinHttpConnect(session, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0);
         if connect.is_null() {
             WinHttpCloseHandle(session);
-            return Err("Не удалось подключиться к api.github.com.".into());
+            return Err(format!("Не удалось подключиться к {host_str}."));
         }
         let request = WinHttpOpenRequest(
             connect,
@@ -633,7 +649,7 @@ fn fetch_latest_github_release() -> Result<Option<(String, String)>, String> {
         if request.is_null() {
             WinHttpCloseHandle(connect);
             WinHttpCloseHandle(session);
-            return Err("Не удалось создать запрос к GitHub.".into());
+            return Err("Не удалось создать HTTPS-запрос к GitHub.".into());
         }
         let ok = WinHttpSendRequest(request, headers.as_ptr(), u32::MAX, std::ptr::null(), 0, 0, 0) != 0
             && WinHttpReceiveResponse(request, std::ptr::null_mut()) != 0;
@@ -655,25 +671,80 @@ fn fetch_latest_github_release() -> Result<Option<(String, String)>, String> {
                 break;
             }
             body.extend_from_slice(&chunk[..read as usize]);
-            if body.len() > 256 * 1024 {
-                break;
+            if body.len() > max_bytes {
+                WinHttpCloseHandle(request);
+                WinHttpCloseHandle(connect);
+                WinHttpCloseHandle(session);
+                return Err("Превышен допустимый размер загружаемого файла.".into());
             }
         }
         WinHttpCloseHandle(request);
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
     }
+    Ok(body)
+}
 
+fn fetch_latest_github_release() -> Result<Option<ReleaseInfo>, String> {
+    let body = winhttp_get_bytes(
+        "api.github.com",
+        "/repos/konst252/StampVector/releases/latest",
+        "Accept: application/vnd.github+json\r\nUser-Agent: StampVector\r\n",
+        512 * 1024,
+        6000,
+    )?;
     let json: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| "Не удалось разобрать ответ GitHub.".to_string())?;
     let Some(tag) = json["tag_name"].as_str() else {
         return Ok(None);
     };
-    let url = json["html_url"]
+    let html_url = json["html_url"]
         .as_str()
         .unwrap_or("https://github.com/konst252/StampVector/releases/latest")
         .to_string();
-    Ok(Some((tag.to_string(), url)))
+    let mut setup_url = None;
+    let mut setup_name = None;
+    if let Some(assets) = json["assets"].as_array() {
+        for asset in assets {
+            if let (Some(name), Some(dl)) = (asset["name"].as_str(), asset["browser_download_url"].as_str()) {
+                if name.to_ascii_lowercase().ends_with("-setup.exe") {
+                    setup_name = Some(name.to_string());
+                    setup_url = Some(dl.to_string());
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Some(ReleaseInfo {
+        tag: tag.to_string(),
+        html_url,
+        setup_url,
+        setup_name,
+    }))
+}
+
+fn download_installer_to_temp(url: &str, file_name: &str) -> Result<PathBuf, String> {
+    let without_scheme = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Поддерживается только HTTPS-загрузка установщика.".to_string())?;
+    let (host, path_part) = without_scheme
+        .split_once('/')
+        .ok_or_else(|| "Некорректный адрес загрузчика.".to_string())?;
+    let full_path = format!("/{path_part}");
+    let bytes = winhttp_get_bytes(
+        host,
+        &full_path,
+        "Accept: application/octet-stream\r\nUser-Agent: StampVector\r\n",
+        64 * 1024 * 1024,
+        30_000,
+    )?;
+    if bytes.len() < 200_000 || !bytes.starts_with(b"MZ") {
+        return Err("Скачанный файл не является корректным установщиком Windows (.exe).".into());
+    }
+    let clean_name = file_name.replace(['\\', '/', ':'], "_");
+    let out_path = std::env::temp_dir().join(clean_name);
+    std::fs::write(&out_path, &bytes).map_err(|e| format!("Не удалось сохранить установщик во временную папку: {e}"))?;
+    Ok(out_path)
 }
 
 #[allow(clippy::too_many_arguments)]

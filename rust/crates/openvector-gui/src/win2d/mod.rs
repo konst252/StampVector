@@ -20,7 +20,7 @@ use openvector::{
 };
 use ffi::*;
 use paint::*;
-use worker::{tint_mask_on_white, LoadedImage, StampWorker, WorkerCommand, WorkerEvent, WM_APP_WORKER};
+use worker::{tint_mask_on_white, LoadedImage, ReleaseInfo, StampWorker, WorkerCommand, WorkerEvent, WM_APP_WORKER};
 
 #[derive(Clone, Copy, Debug)]
 struct CanvasView {
@@ -185,6 +185,7 @@ enum HitAction {
     ZoomStep(i32),
     ToggleShowPaths,
     SetPathStrokeWidth(i32),
+    ContourColor(u32),
     SelectRegion(Option<u64>),
     DeleteRegion(u64),
     ToggleIsolateRegion,
@@ -269,6 +270,7 @@ struct AppState {
     overlay_opacity: f32,
     show_paths: bool,
     path_stroke_width: i32,
+    contour_color: u32,
     tool: Tool,
 
     // Interaction state
@@ -346,6 +348,7 @@ impl AppState {
             overlay_opacity: 0.60,
             show_paths: false,
             path_stroke_width: 1,
+            contour_color: ACCENT,
             tool: Tool::Pan,
             hits: Vec::new(),
             hover_id: None,
@@ -861,10 +864,35 @@ impl AppState {
                     }
                 }
                 WorkerEvent::UpdateChecked(res) => {
+                    self.busy = false;
                     self.status_error = false;
                     self.status = "Готово".into();
                     self.invalidate();
-                    show_update_result(self.hwnd, res);
+                    if let Some((url, file_name)) = show_update_result(self.hwnd, res) {
+                        self.busy = true;
+                        self.status_error = false;
+                        self.status = format!("Загрузка обновления {file_name}…");
+                        self.worker.submit_load(WorkerCommand::DownloadUpdateInstaller { url, file_name });
+                    }
+                }
+                WorkerEvent::UpdateInstallerReady(res) => {
+                    self.busy = false;
+                    match res {
+                        Ok(installer_path) => {
+                            self.status_error = false;
+                            self.status = "Запуск установщика обновления…".into();
+                            launch_file(&installer_path);
+                        }
+                        Err(err) => {
+                            self.status_error = true;
+                            self.status = err.clone();
+                            let title = wide("Ошибка загрузки обновления");
+                            let msg = wide(&format!("{err}\n\nОткрыть страницу релизов GitHub вручную?"));
+                            if unsafe { MessageBoxW(self.hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONWARNING) } == IDYES {
+                                open_url_in_browser("https://github.com/konst252/StampVector/releases/latest");
+                            }
+                        }
+                    }
                 }
                 WorkerEvent::Error(err) => {
                     self.busy = false;
@@ -1039,6 +1067,10 @@ impl AppState {
             HitAction::SetPathStrokeWidth(width) => {
                 self.path_stroke_width = width.clamp(1, 2);
             }
+            HitAction::ContourColor(rgb) => {
+                self.contour_color = rgb;
+                self.show_paths = true;
+            }
             HitAction::SelectRegion(None) => {
                 self.selected_regions.clear();
                 self.isolate_region_preview = false;
@@ -1143,26 +1175,31 @@ impl AppState {
                 }
             }
             HitAction::SelectFillColor(rgb) => {
-                self.fill_color = rgb;
-                self.hex_input = format_rgb_hex(rgb);
                 if self.vector_applied {
+                    self.fill_color = rgb;
+                    self.hex_input = format_rgb_hex(rgb);
                     self.refresh_preview_colors();
                     self.push_history();
                     self.status_error = false;
-                    self.status = format!("Цвет заливки: {}", self.hex_input);
+                    self.status = format!("Заливка вектора: {}", self.hex_input);
                 }
             }
             HitAction::EditHex => {
-                self.hex_editing = true;
-                self.hex_input = format_rgb_hex(self.fill_color);
+                if self.vector_applied {
+                    self.hex_editing = true;
+                    self.hex_input = format_rgb_hex(self.fill_color);
+                }
             }
             HitAction::ApplyVector => {
                 if self.geometry.is_some() {
                     self.vector_applied = true;
+                    self.fill_color = [0, 0, 0];
+                    self.hex_input = "#000000".into();
+                    self.hex_editing = false;
                     self.refresh_preview_colors();
                     self.push_history();
                     self.status_error = false;
-                    self.status = format!("Вектор применён · {}", format_rgb_hex(self.fill_color));
+                    self.status = "Вектор применён к объекту (#000000)".into();
                 }
             }
             HitAction::ToggleInvert => {
@@ -1482,13 +1519,13 @@ impl AppState {
             }
         }
 
-        let draw_contours = self.show_paths && (self.compare_mode != CompareMode::SideBySide || pane_idx == 1);
+        let draw_contours = (self.show_paths || !self.vector_applied) && (self.compare_mode != CompareMode::SideBySide || pane_idx == 1);
         if draw_contours {
             if let Some(geo) = &self.geometry {
                 let stroke = if overlay_mode {
                     if self.overlay_color == 0x000000 { 0xef4444 } else { self.overlay_color }
                 } else {
-                    ACCENT
+                    self.contour_color
                 };
                 paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, stroke, self.path_stroke_width);
             }
@@ -1619,12 +1656,25 @@ impl AppState {
         }
 
         // Top-left pane badge
+        let result_label = if self.vector_applied {
+            match self.compare_mode {
+                CompareMode::SideBySide => "Готовый вектор",
+                CompareMode::Toggle => "Готовый вектор (Space)",
+                CompareMode::Overlay => "Наложение",
+            }
+        } else {
+            match self.compare_mode {
+                CompareMode::SideBySide => "Предпросмотр трассировки",
+                CompareMode::Toggle => "Предпросмотр (Space)",
+                CompareMode::Overlay => "Наложение",
+            }
+        };
         let label = match self.compare_mode {
-            CompareMode::SideBySide => if pane_idx == 0 { "Исходник" } else { "Результат (Potrace)" },
-            CompareMode::Toggle => if self.toggle_show_original { "Исходник (Space)" } else { "Результат (Space)" },
+            CompareMode::SideBySide => if pane_idx == 0 { "Исходник" } else { result_label },
+            CompareMode::Toggle => if self.toggle_show_original { "Исходник (Space)" } else { result_label },
             CompareMode::Overlay => "Наложение",
         };
-        let pill = Rect::new(vp.x + 8, vp.y + 8, 136, 22);
+        let pill = Rect::new(vp.x + 8, vp.y + 8, 174, 22);
         {
             let buf = self.backbuffer.pixels_mut();
             rounded_rect(buf, bw, bh, pill, 4.0, SURFACE, Some(BORDER));
@@ -1703,7 +1753,28 @@ impl AppState {
         y += 28;
         self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "1 пикс.", self.geometry.is_some(), self.path_stroke_width == 1, false, HitAction::SetPathStrokeWidth(1));
         self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "2 пикс.", self.geometry.is_some(), self.path_stroke_width == 2, false, HitAction::SetPathStrokeWidth(2));
-        y += 30;
+        y += 28;
+        if self.compare_mode != CompareMode::Overlay {
+            draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 15), "Цвет контура:", MUTED, DT_LEFT | DT_SINGLELINE);
+            y += 17;
+            let c_swatches = [0x3b6cf6u32, 0xef4444, 0x16a34a, 0xf97316, 0x06b6d4, 0xfacc15];
+            let bw_buf = self.backbuffer.width;
+            let bh_buf = self.backbuffer.height;
+            let sw_w = (pw - 5 * 4) / 6;
+            for (i, &col) in c_swatches.iter().enumerate() {
+                let sr = Rect::new(x + (i as i32) * (sw_w + 4), y, sw_w, 20);
+                let active = self.contour_color == col;
+                let hovered = hover == Some(*next_id);
+                {
+                    let buf = self.backbuffer.pixels_mut();
+                    rounded_rect(buf, bw_buf, bh_buf, sr, 4.0, col, Some(if active { 0xffffff } else if hovered { MUTED } else { CONTROL_BORDER }));
+                }
+                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::ContourColor(col), enabled: true, cursor: IDC_HAND });
+                *next_id += 1;
+            }
+            y += 26;
+        }
+        y += 4;
 
         draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (CTRL+КЛИК)", MUTED, DT_LEFT | DT_SINGLELINE);
         y += 19;
@@ -1821,25 +1892,41 @@ impl AppState {
 
         // ─── APPLY VECTOR & COLOR FILL ───
         draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 15), "ВЕКТОР И ЗАЛИВКА", MUTED, DT_LEFT | DT_SINGLELINE);
-        y += 17;
+        y += 18;
+        let apply_label = if self.vector_applied {
+            format!("✓ Вектор применён ({})", format_rgb_hex(self.fill_color))
+        } else {
+            "Применить вектор к объекту".into()
+        };
+        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 34), &apply_label, self.geometry.is_some(), self.vector_applied, !self.vector_applied, HitAction::ApplyVector);
+        y += 38;
+        let fill_caption = if self.vector_applied {
+            "Цвет заливки готового объекта:"
+        } else {
+            "Цвет заливки (после «Применить»):"
+        };
+        draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 16), fill_caption, if self.vector_applied { TEXT } else { MUTED }, DT_LEFT | DT_SINGLELINE);
+        y += 18;
         {
             let bw_buf = self.backbuffer.width;
             let bh_buf = self.backbuffer.height;
+            let sw_w = 34;
+            let sw_h = 28;
             for (i, &(rgb, _, _)) in DEFAULT_STAMP_COLORS.iter().enumerate() {
                 let col_u32 = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
-                let sr = Rect::new(rx + (i as i32) * 28, y, 24, 22);
-                let active = self.fill_color == rgb;
-                let hovered = hover == Some(*next_id);
+                let sr = Rect::new(rx + (i as i32) * (sw_w + 5), y, sw_w, sw_h);
+                let active = self.vector_applied && self.fill_color == rgb;
+                let hovered = self.vector_applied && hover == Some(*next_id);
                 {
                     let buf = self.backbuffer.pixels_mut();
-                    rounded_rect(buf, bw_buf, bh_buf, sr, 4.0, col_u32, Some(if active { 0xffffff } else if hovered { MUTED } else { CONTROL_BORDER }));
+                    rounded_rect(buf, bw_buf, bh_buf, sr, 5.0, col_u32, Some(if active { 0xffffff } else if hovered { MUTED } else { CONTROL_BORDER }));
                 }
-                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::SelectFillColor(rgb), enabled: true, cursor: IDC_HAND });
+                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::SelectFillColor(rgb), enabled: self.vector_applied, cursor: if self.vector_applied { IDC_HAND } else { IDC_ARROW } });
                 *next_id += 1;
             }
-            let hex_x = rx + 5 * 28 + 4;
-            let hex_rect = Rect::new(hex_x, y, (rx + pw - hex_x).max(70), 22);
-            let hex_hovered = hover == Some(*next_id);
+            let hex_x = rx + 5 * (sw_w + 5) + 2;
+            let hex_rect = Rect::new(hex_x, y, (rx + pw - hex_x).max(74), sw_h);
+            let hex_hovered = self.vector_applied && hover == Some(*next_id);
             {
                 let buf = self.backbuffer.pixels_mut();
                 rounded_rect(
@@ -1847,24 +1934,17 @@ impl AppState {
                     bw_buf,
                     bh_buf,
                     hex_rect,
-                    4.0,
+                    5.0,
                     CONTROL,
                     Some(if self.hex_editing { ACCENT } else if hex_hovered { MUTED } else { CONTROL_BORDER }),
                 );
             }
-            self.hits.push(HitItem { id: *next_id, rect: hex_rect, action: HitAction::EditHex, enabled: true, cursor: IDC_HAND });
+            self.hits.push(HitItem { id: *next_id, rect: hex_rect, action: HitAction::EditHex, enabled: self.vector_applied, cursor: if self.vector_applied { IDC_HAND } else { IDC_ARROW } });
             *next_id += 1;
             let hex_label = if self.hex_editing { format!("{}|", self.hex_input) } else { self.hex_input.clone() };
-            draw_text(mem_dc, self.fonts.mono, hex_rect, &hex_label, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            draw_text(mem_dc, self.fonts.mono, hex_rect, &hex_label, if self.vector_applied { TEXT } else { MUTED }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
-        y += 26;
-        let apply_label = if self.vector_applied {
-            format!("✓ Применено ({}) · обновить", format_rgb_hex(self.fill_color))
-        } else {
-            "Применить вектор к объекту".into()
-        };
-        self.draw_btn(next_id, hover, Rect::new(rx, y, pw, 28), &apply_label, self.geometry.is_some(), self.vector_applied, !self.vector_applied, HitAction::ApplyVector);
-        y += 33;
+        y += 36;
 
         // ─── UNDO / EXPORT ───
         draw_text(mem_dc, self.fonts.small, Rect::new(rx, y, pw, 15), "ПРАВКИ И ГОТОВЫЙ МАКЕТ", MUTED, DT_LEFT | DT_SINGLELINE);
@@ -2114,21 +2194,39 @@ fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-fn show_update_result(hwnd: HWND, res: Result<Option<(String, String)>, String>) {
+fn launch_file(path: &Path) {
+    let op = wide("open");
+    let target = wide(&path.to_string_lossy());
+    unsafe {
+        ShellExecuteW(0, op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL);
+    }
+}
+
+fn show_update_result(hwnd: HWND, res: Result<Option<ReleaseInfo>, String>) -> Option<(String, String)> {
     let current_ver = env!("CARGO_PKG_VERSION");
     let title = wide("Обновление StampVector");
     match res {
-        Ok(Some((tag, url))) => {
-            let newer = match (parse_semver(&tag), parse_semver(current_ver)) {
+        Ok(Some(info)) => {
+            let tag = &info.tag;
+            let newer = match (parse_semver(tag), parse_semver(current_ver)) {
                 (Some(latest), Some(cur)) => latest > cur,
                 _ => tag.trim_start_matches(['v', 'V']) != current_ver,
             };
             if newer {
-                let msg = wide(&format!(
-                    "Доступна новая версия StampVector {tag} (установлена v{current_ver}).\n\nОткрыть страницу скачивания на GitHub?"
-                ));
-                if unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
-                    open_url_in_browser(&url);
+                if let (Some(dl_url), Some(name)) = (info.setup_url, info.setup_name) {
+                    let msg = wide(&format!(
+                        "Доступна новая версия StampVector {tag} (установлена v{current_ver}).\n\nСкачать и запустить русский установщик ({name})?\nПри установке программа предложит закрыть текущее окно."
+                    ));
+                    if unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
+                        return Some((dl_url, name));
+                    }
+                } else {
+                    let msg = wide(&format!(
+                        "Доступна новая версия StampVector {tag} (установлена v{current_ver}).\n\nОткрыть страницу скачивания на GitHub?"
+                    ));
+                    if unsafe { MessageBoxW(hwnd, msg.as_ptr(), title.as_ptr(), MB_YESNO | MB_ICONINFORMATION) } == IDYES {
+                        open_url_in_browser(&info.html_url);
+                    }
                 }
             } else {
                 let msg = wide(&format!(
@@ -2154,6 +2252,7 @@ fn show_update_result(hwnd: HWND, res: Result<Option<(String, String)>, String>)
             }
         }
     }
+    None
 }
 
 fn slider_value_from_x(r: Rect, mx: i32, min: i32, max: i32) -> i32 {
@@ -2857,7 +2956,7 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
             WS_EX_ACCEPTFILES,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE | 0x0100_0000, /* WS_MAXIMIZE */
             wx,
             wy,
             ww,
@@ -2879,6 +2978,8 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
             std::mem::size_of::<i32>() as u32,
         );
         DragAcceptFiles(hwnd, 1);
+        ShowWindow(hwnd, SW_MAXIMIZE);
+        UpdateWindow(hwnd);
 
         let mut state = Box::new(AppState::new(hwnd));
         let mut rc = RECT::default();
@@ -2893,9 +2994,6 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
         if let Some(path) = initial_input {
             state.open_file(path);
         }
-
-        ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
