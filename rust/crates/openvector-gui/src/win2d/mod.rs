@@ -2956,7 +2956,7 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
             WS_EX_ACCEPTFILES,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE | 0x0100_0000, /* WS_MAXIMIZE */
+            WS_OVERLAPPEDWINDOW,
             wx,
             wy,
             ww,
@@ -2978,22 +2978,24 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
             std::mem::size_of::<i32>() as u32,
         );
         DragAcceptFiles(hwnd, 1);
-        ShowWindow(hwnd, SW_MAXIMIZE);
-        UpdateWindow(hwnd);
 
         let mut state = Box::new(AppState::new(hwnd));
+        let state_ptr = &mut *state as *mut AppState;
+        SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
+
+        ShowWindow(hwnd, SW_MAXIMIZE);
         let mut rc = RECT::default();
         GetClientRect(hwnd, &mut rc);
         state.client_w = rc.right - rc.left;
         state.client_h = rc.bottom - rc.top;
         state.compute_layout();
 
-        let state_ptr = &mut *state as *mut AppState;
-        SetWindowLongPtrW(hwnd, GWL_USERDATA, state_ptr as isize);
-
         if let Some(path) = initial_input {
             state.open_file(path);
         }
+
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        UpdateWindow(hwnd);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
