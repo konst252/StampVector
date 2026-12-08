@@ -636,3 +636,76 @@ pub fn paint_crosshair(mem_dc: HDC, viewport: Rect, cx: i32, cy: i32, stroke_rgb
         RestoreDC(mem_dc, saved);
     }
 }
+
+pub fn paint_dashed_line(mem_dc: HDC, viewport: Rect, x0: i32, y0: i32, x1: i32, y1: i32, stroke_rgb: u32) {
+    unsafe {
+        let saved = SaveDC(mem_dc);
+        IntersectClipRect(mem_dc, viewport.x, viewport.y, viewport.right(), viewport.bottom());
+        SetBkMode(mem_dc, TRANSPARENT);
+        let pen = CreatePen(PS_DASH, 1, colorref(stroke_rgb));
+        let old_pen = SelectObject(mem_dc, pen);
+        MoveToEx(mem_dc, x0, y0, std::ptr::null_mut());
+        LineTo(mem_dc, x1, y1);
+        SelectObject(mem_dc, old_pen);
+        DeleteObject(pen);
+        RestoreDC(mem_dc, saved);
+    }
+}
+
+/// Fallback crisp Win32 GDI vector fill renderer for extreme zoom levels (`> 30000 px`).
+pub fn paint_vector_filled_gdi(
+    mem_dc: HDC,
+    clip: Rect,
+    origin_x: f64,
+    origin_y: f64,
+    zoom: f64,
+    geometry: &openvector::contour_fitting::FittedGeometry,
+    fill_rgb: [u8; 3],
+) {
+    if geometry.regions.is_empty() || clip.w <= 0 || clip.h <= 0 {
+        return;
+    }
+    let rgb_u32 = ((fill_rgb[0] as u32) << 16) | ((fill_rgb[1] as u32) << 8) | (fill_rgb[2] as u32);
+    let to_pt = |x: f64, y: f64| POINT {
+        x: (clip.x as f64 + origin_x + x * zoom).round().clamp(-32000.0, 32000.0) as i32,
+        y: (clip.y as f64 + origin_y + y * zoom).round().clamp(-32000.0, 32000.0) as i32,
+    };
+    unsafe {
+        let saved = SaveDC(mem_dc);
+        IntersectClipRect(mem_dc, clip.x, clip.y, clip.right(), clip.bottom());
+        SetPolyFillMode(mem_dc, ALTERNATE);
+        let brush = CreateSolidBrush(colorref(rgb_u32));
+        let old_brush = SelectObject(mem_dc, brush);
+        BeginPath(mem_dc);
+        for region in &geometry.regions {
+            let mut started = false;
+            for edge in &region.edges {
+                let Some(n0) = geometry.nodes.get(edge[3] as usize) else { continue };
+                let Some(n1) = geometry.nodes.get(edge[4] as usize) else { continue };
+                if !started {
+                    let p0 = to_pt(n0.x, n0.y);
+                    MoveToEx(mem_dc, p0.x, p0.y, std::ptr::null_mut());
+                    started = true;
+                }
+                if edge[1] == 1 {
+                    if let Some(cubic) = geometry.cubics.get(edge[0] as usize) {
+                        let p = cubic.points;
+                        let pts = [to_pt(p[2], p[3]), to_pt(p[4], p[5]), to_pt(p[6], p[7])];
+                        PolyBezierTo(mem_dc, pts.as_ptr(), 3);
+                        continue;
+                    }
+                }
+                let p1 = to_pt(n1.x, n1.y);
+                LineTo(mem_dc, p1.x, p1.y);
+            }
+            if started {
+                CloseFigure(mem_dc);
+            }
+        }
+        EndPath(mem_dc);
+        FillPath(mem_dc);
+        SelectObject(mem_dc, old_brush);
+        DeleteObject(brush);
+        RestoreDC(mem_dc, saved);
+    }
+}

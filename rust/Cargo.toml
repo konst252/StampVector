@@ -4,7 +4,7 @@ members = ["crates/openvector", "crates/openvector-cli", "crates/openvector-gui"
 exclude = ["vendor/gpui", "vendor/gpui_linux", "vendor/gpui_macos", "vendor/gpui_wgpu", "vendor/gpui_windows", "vendor/gpui_apple", "vendor/napi-build"]
 
 [workspace.package]
-version = "1.3.1"
+version = "1.4.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 publish = false

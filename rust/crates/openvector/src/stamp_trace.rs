@@ -204,6 +204,8 @@ pub struct StampRegion {
     pub pivot: Option<[f64; 2]>,
     #[serde(default)]
     pub symmetry: Option<SymmetryMode>,
+    #[serde(default)]
+    pub symmetry_axis: Option<f64>,
 }
 
 impl StampRegion {
@@ -944,7 +946,94 @@ pub fn merge_fitted_geometries(parts: &[(FittedGeometry, f64, f64)]) -> Result<F
     Ok(merged)
 }
 
-/// Mirror pixels inside `region` from the chosen clean half onto the opposite half.
+/// Detect the bounding-box center `[cx, cy]` of actual black foreground pixels inside `region`.
+pub fn detect_region_object_center(mask: &[bool], width: usize, height: usize, region: &StampRegion) -> [f64; 2] {
+    let rx0 = region.x.min(width);
+    let ry0 = region.y.min(height);
+    let rx1 = region.x.saturating_add(region.width).min(width);
+    let ry1 = region.y.saturating_add(region.height).min(height);
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for py in ry0..ry1 {
+        for px in rx0..rx1 {
+            if region.contains_pixel(px, py) && mask[py * width + px] {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+                found = true;
+            }
+        }
+    }
+    if found {
+        [(min_x as f64 + max_x as f64 + 1.0) * 0.5, (min_y as f64 + max_y as f64 + 1.0) * 0.5]
+    } else {
+        region.center()
+    }
+}
+
+/// Detect the bounding-box center `[cx, cy]` of the foreground object inside `region` from source luminance.
+pub fn detect_region_object_center_from_luma(
+    width: usize,
+    height: usize,
+    source_lum: &[u8],
+    region: &StampRegion,
+) -> [f64; 2] {
+    if width == 0 || height == 0 || source_lum.len() != width * height {
+        return region.center();
+    }
+    let rx0 = region.x.min(width);
+    let ry0 = region.y.min(height);
+    let rx1 = region.x.saturating_add(region.width).min(width);
+    let ry1 = region.y.saturating_add(region.height).min(height);
+    if rx1 <= rx0 || ry1 <= ry0 {
+        return region.center();
+    }
+    const PAD: usize = 24;
+    let px0 = rx0.saturating_sub(PAD);
+    let py0 = ry0.saturating_sub(PAD);
+    let px1 = (rx1 + PAD).min(width);
+    let py1 = (ry1 + PAD).min(height);
+    let pw = px1 - px0;
+    let ph = py1 - py0;
+    let mut crop = Vec::with_capacity(pw * ph);
+    for y in py0..py1 {
+        crop.extend_from_slice(&source_lum[y * width + px0..y * width + px1]);
+    }
+    let Ok((_, processed)) = prepare_luma_and_mask(pw, ph, &crop, region.options) else {
+        return region.center();
+    };
+    let inner_x = rx0 - px0;
+    let inner_y = ry0 - py0;
+    let mut min_x = usize::MAX;
+    let mut min_y = usize::MAX;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    let mut found = false;
+    for row in 0..(ry1 - ry0) {
+        let py = ry0 + row;
+        for col in 0..(rx1 - rx0) {
+            let px = rx0 + col;
+            if region.contains_pixel(px, py) && processed[(inner_y + row) * pw + (inner_x + col)] {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+                found = true;
+            }
+        }
+    }
+    if found {
+        [(min_x as f64 + max_x as f64 + 1.0) * 0.5, (min_y as f64 + max_y as f64 + 1.0) * 0.5]
+    } else {
+        region.center()
+    }
+}
+
+/// Mirror pixels inside `region` from the chosen clean half onto the opposite half using the object center.
 fn apply_symmetry_to_mask(
     mask: &mut [bool],
     width: usize,
@@ -959,14 +1048,21 @@ fn apply_symmetry_to_mask(
     if rx1 <= rx0 || ry1 <= ry0 {
         return;
     }
+    let obj_center = detect_region_object_center(mask, width, height, region);
     let rw = rx1 - rx0;
     let rh = ry1 - ry0;
     let mut snapshot = vec![false; rw * rh];
     for row in 0..rh {
         snapshot[row * rw..(row + 1) * rw].copy_from_slice(&mask[(ry0 + row) * width + rx0..(ry0 + row) * width + rx1]);
     }
-    let cx = rx0 as f64 + rw as f64 * 0.5;
-    let cy = ry0 as f64 + rh as f64 * 0.5;
+    let cx = match mode {
+        SymmetryMode::LeftToRight | SymmetryMode::RightToLeft => region.symmetry_axis.unwrap_or(obj_center[0]),
+        _ => obj_center[0],
+    };
+    let cy = match mode {
+        SymmetryMode::TopToBottom | SymmetryMode::BottomToTop => region.symmetry_axis.unwrap_or(obj_center[1]),
+        _ => obj_center[1],
+    };
     for row in 0..rh {
         let py = ry0 + row;
         for col in 0..rw {
@@ -1008,6 +1104,8 @@ fn apply_symmetry_to_mask(
                 let s_row = src_y as usize - ry0;
                 let s_col = src_x as usize - rx0;
                 mask[py * width + px] = snapshot[s_row * rw + s_col];
+            } else {
+                mask[py * width + px] = false;
             }
         }
     }
@@ -1040,27 +1138,101 @@ pub fn rotate_fitted_geometry(geometry: &mut FittedGeometry, center: [f64; 2], a
     }
 }
 
-/// Straighten contours inside `geometry` into strict 90° orthogonal H/V straight segments (zero Bezier curves).
+fn rdp_open(pts: &[[f64; 2]], eps: f64, out: &mut Vec<[f64; 2]>) {
+    if pts.len() <= 2 {
+        out.push(pts[0]);
+        return;
+    }
+    let a = pts[0];
+    let b = pts[pts.len() - 1];
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len = (dx * dx + dy * dy).sqrt();
+    let mut max_d = -1.0f64;
+    let mut idx = 0usize;
+    for (i, &p) in pts.iter().enumerate().take(pts.len() - 1).skip(1) {
+        let d = if len <= 1e-6 {
+            (p[0] - a[0]).hypot(p[1] - a[1])
+        } else {
+            ((dy * p[0] - dx * p[1] + b[0] * a[1] - b[1] * a[0]).abs()) / len
+        };
+        if d > max_d {
+            max_d = d;
+            idx = i;
+        }
+    }
+    if max_d > eps {
+        rdp_open(&pts[..=idx], eps, out);
+        rdp_open(&pts[idx..], eps, out);
+    } else {
+        out.push(a);
+    }
+}
+
+fn simplify_closed_polygon(pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
+    let n = pts.len();
+    if n <= 3 {
+        return pts.to_vec();
+    }
+    // Split closed loop at the pair of antipodal-ish vertices furthest from centroid, then simplify both halves.
+    let (mut start_idx, mut max_r2) = (0usize, -1.0f64);
+    let cx = pts.iter().map(|p| p[0]).sum::<f64>() / n as f64;
+    let cy = pts.iter().map(|p| p[1]).sum::<f64>() / n as f64;
+    for (i, p) in pts.iter().enumerate() {
+        let r2 = (p[0] - cx).powi(2) + (p[1] - cy).powi(2);
+        if r2 > max_r2 {
+            max_r2 = r2;
+            start_idx = i;
+        }
+    }
+    let mid_idx = (start_idx + n / 2) % n;
+    let mut ring1 = Vec::with_capacity(n);
+    let mut i = start_idx;
+    loop {
+        ring1.push(pts[i]);
+        if i == mid_idx {
+            break;
+        }
+        i = (i + 1) % n;
+    }
+    let mut ring2 = Vec::with_capacity(n);
+    i = mid_idx;
+    loop {
+        ring2.push(pts[i]);
+        if i == start_idx {
+            break;
+        }
+        i = (i + 1) % n;
+    }
+    let mut out = Vec::with_capacity(n);
+    rdp_open(&ring1, eps, &mut out);
+    rdp_open(&ring2, eps, &mut out);
+    if out.len() >= 3 {
+        out
+    } else {
+        pts.to_vec()
+    }
+}
+
+/// Straighten contours inside `geometry` relative to the object's own dominant orientation:
+/// removes curve roundings, aligns orthogonal stems/bars to 90° relative to the letter,
+/// and keeps slanted legs (like in A, M, K) as sharp intersecting straight segments forming true acute/obtuse corners.
 pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
     if geometry.nodes.len() < 3 || geometry.regions.is_empty() {
         return;
     }
 
-    // 1. De-skew coherent tilt (up to +/-25 deg) so rotated angular glyphs/frames return close to H/V axes.
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
+    // 1. Estimate dominant local orientation modulo 90° from polygon edges (1° bins).
+    let mut bins = [0.0f64; 90];
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
     for node in &geometry.nodes {
-        min_x = min_x.min(node.x);
-        min_y = min_y.min(node.y);
-        max_x = max_x.max(node.x);
-        max_y = max_y.max(node.y);
+        cx += node.x;
+        cy += node.y;
     }
+    cx /= geometry.nodes.len() as f64;
+    cy /= geometry.nodes.len() as f64;
 
-    let mut total_len = 0.0;
-    let mut aligned_len = 0.0;
-    let mut weighted_angle = 0.0;
     for region in &geometry.regions {
         for edge in &region.edges {
             let (Some(n0), Some(n1)) = (geometry.nodes.get(edge[3] as usize), geometry.nodes.get(edge[4] as usize)) else {
@@ -1069,142 +1241,213 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
             let dx = n1.x - n0.x;
             let dy = n1.y - n0.y;
             let len = (dx * dx + dy * dy).sqrt();
-            if len >= 3.0 {
-                total_len += len;
-                let mut angle = dy.atan2(dx).to_degrees().rem_euclid(90.0);
-                if angle > 45.0 {
-                    angle -= 90.0;
+            if len >= 2.0 {
+                let mut deg = dy.atan2(dx).to_degrees().rem_euclid(90.0);
+                if deg >= 90.0 {
+                    deg -= 90.0;
                 }
-                if angle.abs() <= 25.0 {
-                    aligned_len += len;
-                    weighted_angle += angle * len;
+                let bin = (deg.floor() as usize).min(89);
+                bins[bin] += len;
+            }
+        }
+    }
+    let mut best_bin = 0usize;
+    let mut best_score = -1.0f64;
+    for b in 0..90 {
+        let score = (0..=4)
+            .map(|o| {
+                let i = (b + 88 + o) % 90;
+                bins[i] * if o == 2 { 1.0 } else { 0.5 }
+            })
+            .sum::<f64>();
+        if score > best_score {
+            best_score = score;
+            best_bin = b;
+        }
+    }
+    let mut dom_num = 0.0f64;
+    let mut dom_den = 0.0f64;
+    for region in &geometry.regions {
+        for edge in &region.edges {
+            let (Some(n0), Some(n1)) = (geometry.nodes.get(edge[3] as usize), geometry.nodes.get(edge[4] as usize)) else {
+                continue;
+            };
+            let dx = n1.x - n0.x;
+            let dy = n1.y - n0.y;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len >= 2.0 {
+                let deg = dy.atan2(dx).to_degrees().rem_euclid(90.0);
+                let mut diff = deg - best_bin as f64;
+                if diff > 45.0 {
+                    diff -= 90.0;
+                } else if diff < -45.0 {
+                    diff += 90.0;
+                }
+                if diff.abs() <= 8.0 {
+                    dom_num += (best_bin as f64 + diff) * len;
+                    dom_den += len;
                 }
             }
         }
     }
-    if aligned_len > 0.0 && aligned_len >= 0.30 * total_len {
-        let tilt = weighted_angle / aligned_len;
-        if tilt.abs() > 0.25 && tilt.abs() <= 25.0 {
-            rotate_fitted_geometry(geometry, [(min_x + max_x) * 0.5, (min_y + max_y) * 0.5], -tilt);
-        }
-    }
+    let dom_deg = if dom_den > 0.0 { dom_num / dom_den } else { 0.0 };
+    let rad_dom = dom_deg.to_radians();
+    let (sin_d, cos_d) = rad_dom.sin_cos();
+    let to_local = |x: f64, y: f64| -> [f64; 2] {
+        let dx = x - cx;
+        let dy = y - cy;
+        [dx * cos_d + dy * sin_d, -dx * sin_d + dy * cos_d]
+    };
+    let to_world = |u: f64, v: f64| -> [f64; 2] {
+        [cx + u * cos_d - v * sin_d, cy + u * sin_d + v * cos_d]
+    };
 
-    // 2. Rebuild every closed loop purely from strict horizontal & vertical segments (90° corners only).
+    // 2. Rebuild each loop with sharp polygonal vertices and relative 90° H/V snap + sharp slanted intersections.
     let old_nodes = std::mem::take(&mut geometry.nodes);
     geometry.cubics.clear();
     geometry.cubic_storage_slots = 0;
+    let tan_hv = 14.0_f64.to_radians().tan();
+
+    #[derive(Clone, Copy)]
+    enum EdgeLine {
+        Horiz(f64),
+        Vert(f64),
+        Slope([f64; 2], [f64; 2]),
+    }
 
     for region in &mut geometry.regions {
-        let contour = &region.contour;
-        let m = contour.len();
-        if m < 3 {
+        if region.contour.len() < 3 {
             continue;
         }
-        // Track dominant axis run: `(is_horizontal, coord_weighted_sum, weight_sum)`.
-        let mut runs: Vec<(bool, f64, f64)> = Vec::new();
-        for i in 0..m {
-            let p0 = &old_nodes[contour[i]];
-            let p1 = &old_nodes[contour[(i + 1) % m]];
-            let dx = p1.x - p0.x;
-            let dy = p1.y - p0.y;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len <= 1e-6 {
-                continue;
-            }
-            let is_h = dx.abs() >= dy.abs();
-            let coord = if is_h { (p0.y + p1.y) * 0.5 } else { (p0.x + p1.x) * 0.5 };
-            if let Some(last) = runs.last_mut() {
-                if last.0 == is_h {
-                    last.1 += coord * len;
-                    last.2 += len;
-                    continue;
-                }
-            }
-            runs.push((is_h, coord * len, len));
-        }
+        let local_raw: Vec<[f64; 2]> = region
+            .contour
+            .iter()
+            .map(|&nid| to_local(old_nodes[nid].x, old_nodes[nid].y))
+            .collect();
+        let mut pts = simplify_closed_polygon(&local_raw, 1.05);
 
-        // Merge wrap-around run if first and last have same axis.
-        if runs.len() >= 2 && runs[0].0 == runs[runs.len() - 1].0 {
-            let tail = runs.pop().unwrap();
-            runs[0].1 += tail.1;
-            runs[0].2 += tail.2;
-        }
-
-        // Prune micro-jogs (< 1.5 px weight) that merge adjacent same-axis spans into crisp 90° edges.
-        let mut changed = true;
-        while changed && runs.len() > 4 {
-            changed = false;
-            if let Some(min_pos) = (0..runs.len()).min_by(|&a, &b| runs[a].2.partial_cmp(&runs[b].2).unwrap_or(std::cmp::Ordering::Equal)) {
-                if runs[min_pos].2 < 1.5 {
-                    let prev_pos = (min_pos + runs.len() - 1) % runs.len();
-                    let next_pos = (min_pos + 1) % runs.len();
-                    if prev_pos != next_pos && runs[prev_pos].0 == runs[next_pos].0 {
-                        let w_sum = runs[prev_pos].1 + runs[next_pos].1;
-                        let w_tot = runs[prev_pos].2 + runs[next_pos].2;
-                        runs[prev_pos].1 = w_sum;
-                        runs[prev_pos].2 = w_tot;
-                        let mut remove_indices = [min_pos, next_pos];
-                        remove_indices.sort_unstable_by(|a, b| b.cmp(a));
-                        for idx in remove_indices {
-                            runs.remove(idx);
+        // Collapse tiny rounded tip caps (< 2.4 px) connecting longer slanted/straight sides into a sharp corner.
+        let mut pruned = true;
+        while pruned && pts.len() > 4 {
+            pruned = false;
+            let k = pts.len();
+            for i in 0..k {
+                let p_prev = pts[(i + k - 1) % k];
+                let p0 = pts[i];
+                let p1 = pts[(i + 1) % k];
+                let p_next = pts[(i + 2) % k];
+                let edge_len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                let prev_len = (p0[0] - p_prev[0]).hypot(p0[1] - p_prev[1]);
+                let next_len = (p_next[0] - p1[0]).hypot(p_next[1] - p1[1]);
+                if edge_len < 2.4 && prev_len >= 4.0 && next_len >= 4.0 {
+                    // Check angle between prev and next: if converging corner (|dot| < 0.92), drop cap vertex!
+                    let u1 = [(p0[0] - p_prev[0]) / prev_len, (p0[1] - p_prev[1]) / prev_len];
+                    let u2 = [(p_next[0] - p1[0]) / next_len, (p_next[1] - p1[1]) / next_len];
+                    let dot = u1[0] * u2[0] + u1[1] * u2[1];
+                    if dot < 0.92 {
+                        let cross = u1[0] * u2[1] - u1[1] * u2[0];
+                        if cross.abs() > 0.12 {
+                            let dx = p1[0] - p0[0];
+                            let dy = p1[1] - p0[1];
+                            let t = (dx * u2[1] - dy * u2[0]) / cross;
+                            let inter = [p0[0] + t * u1[0], p0[1] + t * u1[1]];
+                            if inter[0].is_finite()
+                                && inter[1].is_finite()
+                                && (inter[0] - p0[0]).hypot(inter[1] - p0[1]) <= 4.0
+                            {
+                                pts[i] = inter;
+                                pts.remove((i + 1) % k);
+                                pruned = true;
+                                break;
+                            }
                         }
-                        changed = true;
                     }
                 }
             }
         }
 
-        // Extract vertices at intersections of strictly alternating H/V runs.
-        let mut poly_pts: Vec<[f64; 2]> = Vec::new();
-        if runs.len() >= 4 && runs.len() % 2 == 0 {
-            for i in 0..runs.len() {
-                let a = &runs[i];
-                let b = &runs[(i + 1) % runs.len()];
-                if a.0 == b.0 || a.2 <= 0.0 || b.2 <= 0.0 {
-                    continue;
-                }
-                let ca = a.1 / a.2;
-                let cb = b.1 / b.2;
-                let pt = if a.0 { [cb, ca] } else { [ca, cb] };
-                if let Some(&prev) = poly_pts.last() {
-                    if (pt[0] - prev[0]).abs() < 1e-3 && (pt[1] - prev[1]).abs() < 1e-3 {
-                        continue;
-                    }
-                }
-                poly_pts.push(pt);
-            }
-            if poly_pts.len() >= 2 {
-                let first = poly_pts[0];
-                let last = poly_pts[poly_pts.len() - 1];
-                if (first[0] - last[0]).abs() < 1e-3 && (first[1] - last[1]).abs() < 1e-3 {
-                    poly_pts.pop();
-                }
+        // Classify edges in letter-local frame and compute sharp intersection vertices.
+        let m = pts.len();
+        let mut lines = Vec::with_capacity(m);
+        for i in 0..m {
+            let a = pts[i];
+            let b = pts[(i + 1) % m];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = (dx * dx + dy * dy).sqrt();
+            if len >= 2.0 && dy.abs() <= tan_hv * dx.abs() {
+                lines.push(EdgeLine::Horiz((a[1] + b[1]) * 0.5));
+            } else if len >= 2.0 && dx.abs() <= tan_hv * dy.abs() {
+                lines.push(EdgeLine::Vert((a[0] + b[0]) * 0.5));
+            } else {
+                lines.push(EdgeLine::Slope(a, b));
             }
         }
 
-        // Degenerate or non-alternating fallback -> orthogonal bounding box preserving winding parity.
-        if poly_pts.len() < 4 || poly_pts.len() % 2 != 0 {
-            let mut lx0 = f64::INFINITY;
-            let mut ly0 = f64::INFINITY;
-            let mut lx1 = f64::NEG_INFINITY;
-            let mut ly1 = f64::NEG_INFINITY;
-            for &nid in contour {
-                let n = &old_nodes[nid];
-                lx0 = lx0.min(n.x);
-                ly0 = ly0.min(n.y);
-                lx1 = lx1.max(n.x);
-                ly1 = ly1.max(n.y);
+        let mut sharp_local = Vec::with_capacity(m);
+        for i in 0..m {
+            let e_prev = lines[(i + m - 1) % m];
+            let e_curr = lines[i];
+            let orig = pts[i];
+            let candidate = match (e_prev, e_curr) {
+                (EdgeLine::Horiz(y), EdgeLine::Vert(x)) | (EdgeLine::Vert(x), EdgeLine::Horiz(y)) => Some([x, y]),
+                (EdgeLine::Horiz(y), EdgeLine::Horiz(y2)) => Some([orig[0], (y + y2) * 0.5]),
+                (EdgeLine::Vert(x), EdgeLine::Vert(x2)) => Some([(x + x2) * 0.5, orig[1]]),
+                (EdgeLine::Horiz(y), EdgeLine::Slope(a, b)) | (EdgeLine::Slope(a, b), EdgeLine::Horiz(y)) => {
+                    let dy = b[1] - a[1];
+                    if dy.abs() > 1e-4 {
+                        Some([a[0] + (y - a[1]) * (b[0] - a[0]) / dy, y])
+                    } else {
+                        Some([orig[0], y])
+                    }
+                }
+                (EdgeLine::Vert(x), EdgeLine::Slope(a, b)) | (EdgeLine::Slope(a, b), EdgeLine::Vert(x)) => {
+                    let dx = b[0] - a[0];
+                    if dx.abs() > 1e-4 {
+                        Some([x, a[1] + (x - a[0]) * (b[1] - a[1]) / dx])
+                    } else {
+                        Some([x, orig[1]])
+                    }
+                }
+                (EdgeLine::Slope(a1, b1), EdgeLine::Slope(a2, b2)) => {
+                    let (d1x, d1y) = (b1[0] - a1[0], b1[1] - a1[1]);
+                    let (d2x, d2y) = (b2[0] - a2[0], b2[1] - a2[1]);
+                    let den = d1x * d2y - d1y * d2x;
+                    if den.abs() > 1e-3 {
+                        let t = ((a2[0] - a1[0]) * d2y - (a2[1] - a1[1]) * d2x) / den;
+                        Some([a1[0] + t * d1x, a1[1] + t * d1y])
+                    } else {
+                        None
+                    }
+                }
+            };
+            let snapped = match candidate {
+                Some(p) if p[0].is_finite() && p[1].is_finite() && (p[0] - orig[0]).hypot(p[1] - orig[1]) <= 4.0 => p,
+                _ => orig,
+            };
+            if sharp_local.last().is_none_or(|prev: &[f64; 2]| (prev[0] - snapped[0]).hypot(prev[1] - snapped[1]) > 1e-3) {
+                sharp_local.push(snapped);
             }
-            poly_pts = vec![[lx0, ly0], [lx1, ly0], [lx1, ly1], [lx0, ly1]];
+        }
+        if sharp_local.len() >= 2
+            && (sharp_local[0][0] - sharp_local[sharp_local.len() - 1][0])
+                .hypot(sharp_local[0][1] - sharp_local[sharp_local.len() - 1][1])
+                <= 1e-3
+        {
+            sharp_local.pop();
+        }
+        if sharp_local.len() < 3 {
+            sharp_local = pts;
         }
 
         let base_node = geometry.nodes.len();
-        let count = poly_pts.len();
+        let count = sharp_local.len();
         let neighbor = region.parent as i64;
         let mut new_contour = Vec::with_capacity(count);
         let mut new_edges = Vec::with_capacity(count);
-        for (k, &[px, py]) in poly_pts.iter().enumerate() {
-            geometry.nodes.push(FitNode { x: px, y: py, kind: 0, cubic: -1 });
+        for (k, &[u, v]) in sharp_local.iter().enumerate() {
+            let [wx, wy] = to_world(u, v);
+            geometry.nodes.push(FitNode { x: wx, y: wy, kind: 0, cubic: -1 });
             let n0 = base_node + k;
             let n1 = base_node + (k + 1) % count;
             new_contour.push(n0);
@@ -1224,6 +1467,84 @@ pub fn render_stamp_vector_bgra(
     transparent_bg: bool,
 ) -> Result<(usize, usize, Vec<u8>), String> {
     render_stamp_vector_bgra_with_color(width, height, geometry, scale, transparent_bg, [0, 0, 0])
+}
+
+/// Render traced stamp vector geometry directly at the zoomed viewport crop (`transform_ox, transform_oy, zoom`),
+/// culling off-screen shapes for sharp, anti-aliased vector preview at any magnification.
+pub fn render_stamp_vector_viewport_bgra(
+    src_width: usize,
+    src_height: usize,
+    geometry: &FittedGeometry,
+    out_w: usize,
+    out_h: usize,
+    transform_ox: f64,
+    transform_oy: f64,
+    zoom: f64,
+    fill_rgb: [u8; 3],
+) -> Result<Vec<u8>, String> {
+    if out_w == 0 || out_h == 0 {
+        return Ok(Vec::new());
+    }
+    let zoom = if zoom.is_finite() && zoom > 0.0 { zoom } else { 1.0 };
+    let mut input = VectorOutputInput::new(geometry, src_width as i64, src_height as i64);
+    input.layout = Layout::Cutouts;
+    let options = read_vector_output(&input, "Stamp Viewport").map_err(|e| e.to_string())?;
+    let mut collector = StampRasterCollector {
+        fills: Vec::new(),
+        fill_bgra: [fill_rgb[2], fill_rgb[1], fill_rgb[0], 255],
+    };
+    walk_vector_output(geometry, &options, &mut collector).map_err(|e| e.to_string())?;
+
+    let mut visible_paths = Vec::with_capacity(collector.fills.len());
+    for path in collector.fills {
+        let mut sx0 = f64::INFINITY;
+        let mut sy0 = f64::INFINITY;
+        let mut sx1 = f64::NEG_INFINITY;
+        let mut sy1 = f64::NEG_INFINITY;
+        let mut fits_fixed = true;
+        for cmd in &path.commands {
+            let check = |x: f64, y: f64, sx0: &mut f64, sy0: &mut f64, sx1: &mut f64, sy1: &mut f64, ok: &mut bool| {
+                let mx = x * zoom + transform_ox;
+                let my = y * zoom + transform_oy;
+                *sx0 = sx0.min(mx);
+                *sy0 = sy0.min(my);
+                *sx1 = sx1.max(mx);
+                *sy1 = sy1.max(my);
+                if !mx.is_finite() || !my.is_finite() || mx.abs() > 30000.0 || my.abs() > 30000.0 {
+                    *ok = false;
+                }
+            };
+            match *cmd {
+                PathCommand::M([x, y]) | PathCommand::L([x, y]) => {
+                    check(x, y, &mut sx0, &mut sy0, &mut sx1, &mut sy1, &mut fits_fixed);
+                }
+                PathCommand::C([x1, y1, x2, y2, x3, y3]) => {
+                    check(x1, y1, &mut sx0, &mut sy0, &mut sx1, &mut sy1, &mut fits_fixed);
+                    check(x2, y2, &mut sx0, &mut sy0, &mut sx1, &mut sy1, &mut fits_fixed);
+                    check(x3, y3, &mut sx0, &mut sy0, &mut sx1, &mut sy1, &mut fits_fixed);
+                }
+                PathCommand::Z => {}
+            }
+        }
+        if sx1 < -2.0 || sy1 < -2.0 || sx0 > out_w as f64 + 2.0 || sy0 > out_h as f64 + 2.0 {
+            continue;
+        }
+        if !fits_fixed {
+            return Err("viewport coordinate exceeds scan converter limit".into());
+        }
+        visible_paths.push(path);
+    }
+
+    let rendered = rasterize_paths(&RasterInput {
+        width: out_w as i64,
+        height: out_h as i64,
+        has_alpha: false,
+        background: Some([255, 255, 255, 255]),
+        transform: [zoom, zoom, transform_ox, transform_oy],
+        paths: &visible_paths,
+    })
+    .map_err(|e| e.to_string())?;
+    Ok(rendered.bgra)
 }
 
 /// Render traced stamp vector geometry with a custom RGB fill color into straight BGRA pixels.
@@ -2620,12 +2941,44 @@ mod tests {
         .unwrap();
         region.symmetry = Some(SymmetryMode::LeftToRight);
         let mask = prepare_mask_from_luma_with_regions(w, h, &lum, StampTraceOptions::default(), &[region]).unwrap();
-        // Mirrored across center x=12 -> x=14..18 must now be black.
+        // Mirror across object ink center x=8 -> x=8..10 inside region must be black (not region center x=12 -> x=14..18).
         for y in 6..18 {
-            for x in 14..18 {
-                assert!(mask[y * w + x], "right half pixel ({x},{y}) should be mirrored from left half");
+            for x in 8..10 {
+                assert!(mask[y * w + x], "right half of object ({x},{y}) should mirror around object center x=8");
             }
         }
+        assert!(!mask[10 * w + 16], "empty right margin far from object should stay background");
+    }
+
+    #[test]
+    fn slanted_a_letter_keeps_slanted_legs_and_sharp_corners_when_straightened() {
+        let mut geo = FittedGeometry {
+            cubic_storage_slots: 0,
+            cubics: vec![],
+            nodes: vec![
+                FitNode { x: 10.0, y: 30.0, kind: 0, cubic: -1 },
+                FitNode { x: 18.0, y: 10.2, kind: 0, cubic: -1 },
+                FitNode { x: 19.2, y: 9.8, kind: 0, cubic: -1 }, // tiny blunt apex cap
+                FitNode { x: 27.0, y: 30.0, kind: 0, cubic: -1 },
+            ],
+            regions: vec![FitRegion {
+                bgra: [0, 0, 0, 255],
+                pixel_count: 100,
+                color_index: 0,
+                parent: -1,
+                contour: vec![0, 1, 2, 3],
+                boundary: vec![],
+                edges: vec![
+                    [0, 0, -1, 0, 1, 0, 1],
+                    [1, 0, -1, 1, 2, 1, 2],
+                    [2, 0, -1, 2, 3, 2, 3],
+                    [3, 0, -1, 3, 0, 3, 0],
+                ],
+            }],
+        };
+        straighten_fitted_geometry(&mut geo);
+        assert!(geo.cubics.is_empty());
+        assert_eq!(geo.regions[0].contour.len(), 3, "blunt apex cap should collapse into sharp 3-corner triangle");
     }
 
     #[test]

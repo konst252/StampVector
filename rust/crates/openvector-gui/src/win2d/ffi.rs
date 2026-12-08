@@ -127,6 +127,22 @@ pub struct MINMAXINFO {
 }
 
 #[repr(C)]
+pub struct CHOOSECOLORW {
+    pub lStructSize: DWORD,
+    pub hwndOwner: HWND,
+    pub hInstance: HWND,
+    pub rgbResult: DWORD,
+    pub lpCustColors: *mut DWORD,
+    pub Flags: DWORD,
+    pub lCustData: isize,
+    pub lpfnHook: *const c_void,
+    pub lpTemplateName: *const u16,
+}
+
+pub const CC_RGBINIT: DWORD = 0x0000_0001;
+pub const CC_FULLOPEN: DWORD = 0x0000_0002;
+
+#[repr(C)]
 pub struct OPENFILENAMEW {
     pub lStructSize: DWORD,
     pub hwndOwner: HWND,
@@ -203,8 +219,11 @@ pub const GWL_USERDATA: i32 = -21;
 
 pub const IDC_ARROW: usize = 32512;
 pub const IDC_CROSS: usize = 32515;
-pub const IDC_SIZEALL: usize = 32646;
+pub const IDC_SIZENWSE: usize = 32642;
+pub const IDC_SIZENESW: usize = 32643;
 pub const IDC_SIZEWE: usize = 32644;
+pub const IDC_SIZENS: usize = 32645;
+pub const IDC_SIZEALL: usize = 32646;
 pub const IDC_HAND: usize = 32649;
 
 pub const BI_RGB: DWORD = 0;
@@ -234,6 +253,8 @@ pub const CLEARTYPE_QUALITY: DWORD = 5;
 pub const DEFAULT_PITCH: DWORD = 0;
 
 pub const PS_SOLID: i32 = 0;
+pub const PS_DASH: i32 = 1;
+pub const ALTERNATE: i32 = 1;
 pub const AC_SRC_OVER: u8 = 0x00;
 pub const AC_SRC_ALPHA: u8 = 0x01;
 
@@ -386,6 +407,12 @@ unsafe extern "system" {
     pub fn MoveToEx(hdc: HDC, x: i32, y: i32, lppt: *mut POINT) -> BOOL;
     pub fn LineTo(hdc: HDC, x: i32, y: i32) -> BOOL;
     pub fn PolyBezier(hdc: HDC, apt: *const POINT, cpt: DWORD) -> BOOL;
+    pub fn PolyBezierTo(hdc: HDC, apt: *const POINT, cpt: DWORD) -> BOOL;
+    pub fn BeginPath(hdc: HDC) -> BOOL;
+    pub fn EndPath(hdc: HDC) -> BOOL;
+    pub fn CloseFigure(hdc: HDC) -> BOOL;
+    pub fn FillPath(hdc: HDC) -> BOOL;
+    pub fn SetPolyFillMode(hdc: HDC, mode: i32) -> i32;
     pub fn IntersectClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
     pub fn SaveDC(hdc: HDC) -> i32;
     pub fn RestoreDC(hdc: HDC, nSavedDC: i32) -> BOOL;
@@ -412,6 +439,7 @@ unsafe extern "system" {
 unsafe extern "system" {
     pub fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> BOOL;
     pub fn GetSaveFileNameW(lpofn: *mut OPENFILENAMEW) -> BOOL;
+    pub fn ChooseColorW(lpcc: *mut CHOOSECOLORW) -> BOOL;
 }
 
 #[link(name = "shell32")]
