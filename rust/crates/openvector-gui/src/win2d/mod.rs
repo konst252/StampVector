@@ -15,7 +15,7 @@ use openvector::{
         export_stamp_transparent_png_with_color, format_rgb_hex, parse_hex_rgb, RegionShape,
         StampRegion, StampTraceOptions, StampVectorOptions, SymmetryMode, DEFAULT_STAMP_COLORS,
     },
-    svg::export_stamp_svg_with_color,
+    svg::{export_stamp_svg, export_stamp_svg_with_color},
     vector_output::VectorOutputInput,
 };
 use ffi::*;
@@ -1496,21 +1496,27 @@ impl AppState {
 
         // Isolate selected region dimming + region borders (rect, lasso, or polygon)
         {
+            let primary_rect = if self.isolate_region_preview {
+                self.primary_selected()
+                    .and_then(|id| self.regions.iter().find(|x| x.id == id))
+                    .map(|r| (r.x, r.y, r.width, r.height))
+            } else {
+                None
+            };
+            let selected_ids = &self.selected_regions;
             let buf = self.backbuffer.pixels_mut();
-            if self.isolate_region_preview {
-                if let Some(r) = self.primary_selected().and_then(|id| self.regions.iter().find(|x| x.id == id)) {
-                    let rx0 = (vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32).max(vp.x);
-                    let ry0 = (vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32).max(vp.y);
-                    let rx1 = (vp.x + (self.view.origin_x + (r.x + r.width) as f64 * self.view.zoom).round() as i32).min(vp.right());
-                    let ry1 = (vp.y + (self.view.origin_y + (r.y + r.height) as f64 * self.view.zoom).round() as i32).min(vp.bottom());
-                    fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, vp.y, vp.w, (ry0 - vp.y).max(0)), 0x000000, 0.45);
-                    fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, ry1, vp.w, (vp.bottom() - ry1).max(0)), 0x000000, 0.45);
-                    fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, ry0, (rx0 - vp.x).max(0), (ry1 - ry0).max(0)), 0x000000, 0.45);
-                    fill_alpha_rect(buf, bw, bh, Rect::new(rx1, ry0, (vp.right() - rx1).max(0), (ry1 - ry0).max(0)), 0x000000, 0.45);
-                }
+            if let Some((rx, ry, rw, rh)) = primary_rect {
+                let rx0 = (vp.x + (self.view.origin_x + rx as f64 * self.view.zoom).round() as i32).max(vp.x);
+                let ry0 = (vp.y + (self.view.origin_y + ry as f64 * self.view.zoom).round() as i32).max(vp.y);
+                let rx1 = (vp.x + (self.view.origin_x + (rx + rw) as f64 * self.view.zoom).round() as i32).min(vp.right());
+                let ry1 = (vp.y + (self.view.origin_y + (ry + rh) as f64 * self.view.zoom).round() as i32).min(vp.bottom());
+                fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, vp.y, vp.w, (ry0 - vp.y).max(0)), 0x000000, 0.45);
+                fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, ry1, vp.w, (vp.bottom() - ry1).max(0)), 0x000000, 0.45);
+                fill_alpha_rect(buf, bw, bh, Rect::new(vp.x, ry0, (rx0 - vp.x).max(0), (ry1 - ry0).max(0)), 0x000000, 0.45);
+                fill_alpha_rect(buf, bw, bh, Rect::new(rx1, ry0, (vp.right() - rx1).max(0), (ry1 - ry0).max(0)), 0x000000, 0.45);
             }
             for r in &self.regions {
-                let sel = self.is_selected(r.id);
+                let sel = selected_ids.contains(&r.id);
                 if r.polygon.len() < 3 {
                     let rx = vp.x + (self.view.origin_x + r.x as f64 * self.view.zoom).round() as i32;
                     let ry = vp.y + (self.view.origin_y + r.y as f64 * self.view.zoom).round() as i32;
