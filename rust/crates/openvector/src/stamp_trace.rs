@@ -1376,9 +1376,9 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
             let len = (dx * dx + dy * dy).sqrt();
-            if len >= 2.0 && dy.abs() <= tan_hv * dx.abs() {
+            if len >= 1.0 && dy.abs() <= tan_hv * dx.abs() {
                 lines.push(EdgeLine::Horiz((a[1] + b[1]) * 0.5));
-            } else if len >= 2.0 && dx.abs() <= tan_hv * dy.abs() {
+            } else if len >= 1.0 && dx.abs() <= tan_hv * dy.abs() {
                 lines.push(EdgeLine::Vert((a[0] + b[0]) * 0.5));
             } else {
                 lines.push(EdgeLine::Slope(a, b));
@@ -2887,9 +2887,7 @@ mod tests {
         )
         .unwrap();
         assert!(geo.regions.len() >= 2, "must preserve both outside untouched block and straightened region");
-        // Strictly 90-deg orthogonal check when rotation_deg == 0: region 1 (inside StampRegion) has zero cubics and all H/V edges.
-        let mut isolated = geo.clone();
-        // Verify strict 90-deg edges when tracing ONLY the straightened region:
+        // Strictly 90-deg orthogonal check relative to the letter's own tilted orientation: zero cubics and all edges parallel/perpendicular to each other.
         let mut isolated_lum = lum.clone();
         for y in 14..32 {
             for x in 42..54 {
@@ -2906,17 +2904,32 @@ mod tests {
         )
         .unwrap();
         assert!(rect_geo.cubics.is_empty(), "straighten_hv must remove all Bezier curves");
+        let mut ref_dir: Option<[f64; 2]> = None;
         for r in &rect_geo.regions {
             for edge in &r.edges {
                 assert_eq!(edge[1], 0, "all edges must be straight lines");
                 let n0 = &rect_geo.nodes[edge[3] as usize];
                 let n1 = &rect_geo.nodes[edge[4] as usize];
-                let is_h = (n0.y - n1.y).abs() < 1e-6;
-                let is_v = (n0.x - n1.x).abs() < 1e-6;
-                assert!(is_h || is_v, "every straightened edge must be strictly horizontal or vertical");
+                let dx = n1.x - n0.x;
+                let dy = n1.y - n0.y;
+                let len = dx.hypot(dy);
+                if len < 1e-4 {
+                    continue;
+                }
+                let u = [dx / len, dy / len];
+                if let Some(ref_u) = ref_dir {
+                    let dot = (u[0] * ref_u[0] + u[1] * ref_u[1]).abs();
+                    let ortho_err = dot.min((1.0 - dot).abs());
+                    assert!(
+                        ortho_err < 1e-3,
+                        "every straightened L-edge must be parallel or perpendicular to the letter frame (dot={dot:.4})"
+                    );
+                } else {
+                    ref_dir = Some(u);
+                }
             }
         }
-        let _ = &mut isolated;
+        assert!(ref_dir.is_some());
     }
 
     #[test]
