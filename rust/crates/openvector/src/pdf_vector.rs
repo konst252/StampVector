@@ -550,12 +550,12 @@ fn try_parse_obj_header(bytes: &[u8], pos: usize) -> Option<(u32, u16, usize)> {
     if p3 - p2 > 5 {
         return None;
     }
-    let gen: u16 = std::str::from_utf8(&bytes[p2..p3]).ok()?.parse().ok()?;
+    let obj_gen: u16 = std::str::from_utf8(&bytes[p2..p3]).ok()?.parse().ok()?;
     let p4 = skip_ws_and_comments(bytes, p3);
     if p4 == p3 || !starts_with_keyword(bytes, p4, b"obj") {
         return None;
     }
-    Some((num, gen, skip_ws_and_comments(bytes, p4 + 3)))
+    Some((num, obj_gen, skip_ws_and_comments(bytes, p4 + 3)))
 }
 
 fn advance_past_stream_keyword(bytes: &[u8], mut pos: usize) -> usize {
@@ -1906,7 +1906,13 @@ fn build_unified_geometry(layers: &[PaintLayer]) -> FittedGeometry {
                 {
                     continue;
                 }
-                collect_seg_intersections(s1, s2, &mut splits[i], &mut splits[j]);
+                let (lo, hi) = if i < j { (i, j) } else { (j, i) };
+                let (left_s, right_s) = splits.split_at_mut(hi);
+                if i < j {
+                    collect_seg_intersections(s1, s2, &mut left_s[lo], &mut right_s[0]);
+                } else {
+                    collect_seg_intersections(s1, s2, &mut right_s[0], &mut left_s[lo]);
+                }
             }
         }
     }
