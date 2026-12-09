@@ -1135,6 +1135,34 @@ fn refit_interior_regions_in_place(
         geometry.regions[idx].contour = new_contour;
         geometry.regions[idx].edges = new_edges;
     }
+    compact_geometry_cubics(geometry);
+}
+
+fn compact_geometry_cubics(geometry: &mut FittedGeometry) {
+    let old_cubics = std::mem::take(&mut geometry.cubics);
+    let mut by_idx: std::collections::HashMap<usize, Cubic> =
+        old_cubics.into_iter().map(|c| (c.index, c)).collect();
+    let mut used = std::collections::HashMap::<usize, usize>::new();
+    for reg in &mut geometry.regions {
+        for edge in &mut reg.edges {
+            if edge[1] == 1 && edge[0] >= 0 {
+                let old_id = edge[0] as usize;
+                let next_id = if let Some(&mapped) = used.get(&old_id) {
+                    mapped
+                } else if let Some(mut c) = by_idx.remove(&old_id) {
+                    let mapped = geometry.cubics.len();
+                    c.index = mapped;
+                    geometry.cubics.push(c);
+                    used.insert(old_id, mapped);
+                    mapped
+                } else {
+                    continue;
+                };
+                edge[0] = next_id as i64;
+            }
+        }
+    }
+    geometry.cubic_storage_slots = geometry.cubics.len();
 }
 
 /// Preprocess and trace a full stamp image including any per-region overrides.
@@ -1927,6 +1955,9 @@ pub fn straighten_fitted_regions(geometry: &mut FittedGeometry, target_regions: 
         }
         geometry.regions[idx].contour = new_contour;
         geometry.regions[idx].edges = new_edges;
+    }
+    if target_regions.is_some() {
+        compact_geometry_cubics(geometry);
     }
 }
 
