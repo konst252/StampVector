@@ -889,7 +889,14 @@ struct PdfSubpath {
     closed: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
+struct ClipMask {
+    polygons: Vec<Vec<[f64; 2]>>,
+    rule: PaintRule,
+    bbox: [f64; 4],
+}
+
+#[derive(Clone, Debug)]
 struct GState {
     ctm: [f64; 6],
     line_width: f64,
@@ -898,8 +905,11 @@ struct GState {
     miter_limit: f64,
     fill_is_white: bool,
     stroke_is_white: bool,
+    fill_is_subtractive_tint: bool,
+    stroke_is_subtractive_tint: bool,
     fill_alpha: f64,
     stroke_alpha: f64,
+    clips: Vec<ClipMask>,
     dash: Option<()>,
 }
 
@@ -913,8 +923,11 @@ impl Default for GState {
             miter_limit: 10.0,
             fill_is_white: false,
             stroke_is_white: false,
+            fill_is_subtractive_tint: false,
+            stroke_is_subtractive_tint: false,
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            clips: Vec::new(),
             dash: None,
         }
     }
@@ -947,7 +960,7 @@ fn rgb_is_white(r: f64, g: f64, b: f64) -> bool {
     lum >= 0.96
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PaintRule {
     NonZero,
     EvenOdd,
@@ -959,11 +972,12 @@ struct PaintLayer {
     rule: PaintRule,
     is_white: bool,
     bbox: [f64; 4],
+    clips: Vec<ClipMask>,
 }
 
 enum RecordedOp {
-    Fill { subpaths: Vec<Vec<[f64; 2]>>, rule: PaintRule, is_white: bool },
-    Stroke { subpaths: Vec<PdfSubpath>, width_px: f64, cap: u8, join: u8, miter: f64, is_white: bool },
+    Fill { subpaths: Vec<Vec<[f64; 2]>>, rule: PaintRule, is_white: bool, clips: Vec<ClipMask> },
+    Stroke { subpaths: Vec<PdfSubpath>, width_px: f64, cap: u8, join: u8, miter: f64, is_white: bool, clips: Vec<ClipMask> },
 }
 
 struct StreamCollector<'a> {
@@ -976,6 +990,27 @@ struct StreamCollector<'a> {
 }
 
 impl<'a> StreamCollector<'a> {
+    fn is_subtractive_colorspace(&self, resources: Option<&PdfVal>, cs_name: &str) -> bool {
+        if cs_name == "DeviceCMYK" {
+            return true;
+        }
+        let Some(res) = resources else {
+            return false;
+        };
+        let Some(cs_dict) = self.doc.dict_get(res, "ColorSpace") else {
+            return false;
+        };
+        let Some(cs_val) = self.doc.dict_get(cs_dict, cs_name) else {
+            return false;
+        };
+        if let Some(arr) = cs_val.as_array() {
+            if let Some(first) = arr.first().and_then(|v| self.doc.resolve(v)).and_then(PdfVal::as_name) {
+                return matches!(first, "Separation" | "DeviceN" | "DeviceCMYK");
+            }
+        }
+        false
+    }
+
     fn run_stream(&mut self, stream_bytes: &[u8], resources: Option<&PdfVal>, mut state: GState, depth: usize) {
         if depth > 16 {
             return;
@@ -985,12 +1020,13 @@ impl<'a> StreamCollector<'a> {
         let mut operands: Vec<CsTok> = Vec::new();
         let mut subpaths: Vec<PdfSubpath> = Vec::new();
         let mut cur_pt: Option<[f64; 2]> = None;
+        let mut pending_clip: Option<PaintRule> = None;
 
         for tok in tokens {
             match tok {
                 CsTok::Op(op) => {
                     match op.as_str() {
-                        "q" => stack.push(state),
+                        "q" => stack.push(state.clone()),
                         "Q" => {
                             if let Some(prev) = stack.pop() {
                                 state = prev;
@@ -1096,20 +1132,42 @@ impl<'a> StreamCollector<'a> {
                                 }
                             }
                         }
+                        "cs" => {
+                            if let Some(CsTok::Name(name)) = operands.last() {
+                                state.fill_is_subtractive_tint = self.is_subtractive_colorspace(resources, name);
+                            }
+                        }
+                        "CS" => {
+                            if let Some(CsTok::Name(name)) = operands.last() {
+                                state.stroke_is_subtractive_tint = self.is_subtractive_colorspace(resources, name);
+                            }
+                        }
                         "sc" | "scn" => {
                             let nums: Vec<f64> = operands.iter().filter_map(tok_num).collect();
                             if nums.len() == 1 {
-                                state.fill_is_white = rgb_is_white(nums[0], nums[0], nums[0]);
-                            } else if nums.len() >= 3 {
+                                let v = if state.fill_is_subtractive_tint { 1.0 - nums[0] } else { nums[0] };
+                                state.fill_is_white = rgb_is_white(v, v, v);
+                            } else if nums.len() == 3 {
                                 state.fill_is_white = rgb_is_white(nums[0], nums[1], nums[2]);
+                            } else if nums.len() >= 4 {
+                                let r = (1.0 - nums[0]) * (1.0 - nums[3]);
+                                let g = (1.0 - nums[1]) * (1.0 - nums[3]);
+                                let b = (1.0 - nums[2]) * (1.0 - nums[3]);
+                                state.fill_is_white = rgb_is_white(r, g, b);
                             }
                         }
                         "SC" | "SCN" => {
                             let nums: Vec<f64> = operands.iter().filter_map(tok_num).collect();
                             if nums.len() == 1 {
-                                state.stroke_is_white = rgb_is_white(nums[0], nums[0], nums[0]);
-                            } else if nums.len() >= 3 {
+                                let v = if state.stroke_is_subtractive_tint { 1.0 - nums[0] } else { nums[0] };
+                                state.stroke_is_white = rgb_is_white(v, v, v);
+                            } else if nums.len() == 3 {
                                 state.stroke_is_white = rgb_is_white(nums[0], nums[1], nums[2]);
+                            } else if nums.len() >= 4 {
+                                let r = (1.0 - nums[0]) * (1.0 - nums[3]);
+                                let g = (1.0 - nums[1]) * (1.0 - nums[3]);
+                                let b = (1.0 - nums[2]) * (1.0 - nums[3]);
+                                state.stroke_is_white = rgb_is_white(r, g, b);
                             }
                         }
                         "gs" => {
@@ -1243,11 +1301,21 @@ impl<'a> StreamCollector<'a> {
                                 cur_pt = Some(sp.start);
                             }
                         }
+                        "W" => {
+                            pending_clip = Some(PaintRule::NonZero);
+                        }
+                        "W*" => {
+                            pending_clip = Some(PaintRule::EvenOdd);
+                        }
                         "f" | "F" | "f*" => {
                             let rule = if op == "f*" { PaintRule::EvenOdd } else { PaintRule::NonZero };
                             let path_list = std::mem::take(&mut subpaths);
                             cur_pt = None;
-                            self.push_fill(path_list, rule, state.fill_is_white, state.fill_alpha);
+                            let new_clip = pending_clip.take().map(|cr| build_clip_mask(&path_list, cr));
+                            self.push_fill(path_list, rule, state.fill_is_white, state.fill_alpha, &state.clips);
+                            if let Some(Some(cm)) = new_clip {
+                                state.clips.push(cm);
+                            }
                         }
                         "S" | "s" => {
                             let mut path_list = std::mem::take(&mut subpaths);
@@ -1257,7 +1325,11 @@ impl<'a> StreamCollector<'a> {
                                 }
                             }
                             cur_pt = None;
-                            self.push_stroke(path_list, &state);
+                            let new_clip = pending_clip.take().map(|cr| build_clip_mask(&path_list, cr));
+                            self.push_stroke(&path_list, &state);
+                            if let Some(Some(cm)) = new_clip {
+                                state.clips.push(cm);
+                            }
                         }
                         "B" | "B*" | "b" | "b*" => {
                             let mut path_list = std::mem::take(&mut subpaths);
@@ -1268,12 +1340,21 @@ impl<'a> StreamCollector<'a> {
                             }
                             let rule = if op.ends_with('*') { PaintRule::EvenOdd } else { PaintRule::NonZero };
                             cur_pt = None;
-                            self.push_fill(path_list.clone(), rule, state.fill_is_white, state.fill_alpha);
-                            self.push_stroke(path_list, &state);
+                            let new_clip = pending_clip.take().map(|cr| build_clip_mask(&path_list, cr));
+                            self.push_fill(path_list.clone(), rule, state.fill_is_white, state.fill_alpha, &state.clips);
+                            self.push_stroke(&path_list, &state);
+                            if let Some(Some(cm)) = new_clip {
+                                state.clips.push(cm);
+                            }
                         }
                         "n" => {
-                            subpaths.clear();
+                            let path_list = std::mem::take(&mut subpaths);
                             cur_pt = None;
+                            if let Some(cr) = pending_clip.take() {
+                                if let Some(cm) = build_clip_mask(&path_list, cr) {
+                                    state.clips.push(cm);
+                                }
+                            }
                         }
                         "Do" => {
                             if let (Some(res), Some(CsTok::Name(xname))) = (resources, operands.last()) {
@@ -1284,7 +1365,7 @@ impl<'a> StreamCollector<'a> {
                                             self.has_raster_images = true;
                                         } else if subtype == Some("Form") {
                                             if let Ok(form_bytes) = self.doc.decode_stream(xobj) {
-                                                let mut form_state = state;
+                                                let mut form_state = state.clone();
                                                 if let Some(PdfVal::Array(m)) = self.doc.dict_get(xobj, "Matrix") {
                                                     let nums: Vec<f64> = m
                                                         .iter()
@@ -1320,13 +1401,13 @@ impl<'a> StreamCollector<'a> {
         }
     }
 
-    fn push_fill(&mut self, path_list: Vec<PdfSubpath>, rule: PaintRule, is_white: bool, alpha: f64) {
+    fn push_fill(&mut self, path_list: Vec<PdfSubpath>, rule: PaintRule, is_white: bool, alpha: f64, clips: &[ClipMask]) {
         if alpha <= 0.02 || path_list.is_empty() {
             return;
         }
         let mut polys = Vec::new();
         for sp in path_list {
-            let mut poly = flatten_subpath(&sp, 0.06);
+            let mut poly = flatten_subpath(&sp, 0.04);
             if poly.len() >= 3 {
                 dedup_consecutive(&mut poly, 1e-4);
                 if poly.len() >= 3 {
@@ -1345,22 +1426,23 @@ impl<'a> StreamCollector<'a> {
             }
         }
         self.raw_path_ops += 1;
-        self.ops.push(RecordedOp::Fill { subpaths: polys, rule, is_white });
+        self.ops.push(RecordedOp::Fill { subpaths: polys, rule, is_white, clips: clips.to_vec() });
     }
 
-    fn push_stroke(&mut self, path_list: Vec<PdfSubpath>, state: &GState) {
+    fn push_stroke(&mut self, path_list: &[PdfSubpath], state: &GState) {
         if state.stroke_alpha <= 0.02 || path_list.is_empty() {
             return;
         }
         let width_px = (state.line_width * ctm_scale_avg(state.ctm)).max(0.45);
         self.raw_path_ops += 1;
         self.ops.push(RecordedOp::Stroke {
-            subpaths: path_list,
+            subpaths: path_list.to_vec(),
             width_px,
             cap: state.line_cap,
             join: state.line_join,
             miter: state.miter_limit,
             is_white: state.stroke_is_white,
+            clips: state.clips.clone(),
         });
     }
 }
@@ -1527,189 +1609,127 @@ fn stitch_polylines(chains: Vec<PolyChain>, tol: f64) -> (Vec<PolyChain>, usize)
     (work, joins)
 }
 
-fn expand_chain_stroke(chain: &PolyChain, half_w: f64, cap: u8, join: u8, miter_limit: f64) -> Vec<[f64; 2]> {
+fn build_clip_mask(path_list: &[PdfSubpath], rule: PaintRule) -> Option<ClipMask> {
+    let mut polys = Vec::new();
+    for sp in path_list {
+        let mut poly = flatten_subpath(sp, 0.04);
+        if poly.len() >= 3 {
+            dedup_consecutive(&mut poly, 1e-4);
+            if poly.len() >= 3 {
+                polys.push(poly);
+            }
+        }
+    }
+    if polys.is_empty() {
+        return None;
+    }
+    let bbox = layer_bbox(&polys);
+    Some(ClipMask { polygons: polys, rule, bbox })
+}
+
+fn expand_chain_to_convex_parts(
+    chain: &PolyChain,
+    half_w: f64,
+    cap: u8,
+    join: u8,
+    miter_limit: f64,
+    out: &mut Vec<Vec<[f64; 2]>>,
+) {
     let mut pts = chain.pts.clone();
     dedup_consecutive(&mut pts, 1e-4);
     if pts.is_empty() {
-        return Vec::new();
+        return;
     }
     if pts.len() == 1 {
-        return if cap == 1 {
-            circle_poly(pts[0], half_w, 16)
+        if cap == 1 {
+            out.push(circle_poly(pts[0], half_w, 16));
         } else {
             let p = pts[0];
-            vec![
+            out.push(vec![
                 [p[0] - half_w, p[1] - half_w],
                 [p[0] + half_w, p[1] - half_w],
                 [p[0] + half_w, p[1] + half_w],
                 [p[0] - half_w, p[1] + half_w],
-            ]
-        };
+            ]);
+        }
+        return;
     }
 
     let n = pts.len();
     let seg_count = if chain.closed { n } else { n - 1 };
-    let mut left_side: Vec<[f64; 2]> = Vec::with_capacity(n * 3);
-    let mut right_side: Vec<[f64; 2]> = Vec::with_capacity(n * 3);
-
-    let dir_of = |i: usize| -> [f64; 2] {
+    let mut dirs: Vec<[f64; 2]> = Vec::with_capacity(seg_count);
+    for i in 0..seg_count {
         let a = pts[i];
         let b = pts[(i + 1) % n];
         let dx = b[0] - a[0];
         let dy = b[1] - a[1];
-        let len = dx.hypot(dy).max(1e-9);
-        [dx / len, dy / len]
-    };
-    let left_n = |d: [f64; 2]| [-d[1], d[0]];
-
-    if chain.closed {
-        let mut outer = Vec::with_capacity(n * 3);
-        let mut inner = Vec::with_capacity(n * 3);
-        for i in 0..n {
-            let d_prev = dir_of((i + n - 1) % n);
-            let d_next = dir_of(i);
-            let p = pts[i];
-            append_join_pts(&mut outer, p, d_prev, d_next, left_n(d_prev), left_n(d_next), half_w, join, miter_limit, true);
-            append_join_pts(&mut inner, p, d_prev, d_next, [-left_n(d_prev)[0], -left_n(d_prev)[1]], [-left_n(d_next)[0], -left_n(d_next)[1]], half_w, join, miter_limit, false);
-        }
-        // Closed ribbon = outer boundary + reversed inner boundary (even-odd / nonzero handles hole or overlap)
-        dedup_consecutive(&mut outer, 1e-5);
-        dedup_consecutive(&mut inner, 1e-5);
-        if outer.len() >= 3 && inner.len() >= 3 {
-            // Connect inner hole inside same non-zero loop or return separately?
-            //Wait: a closed stroke loop has winding +1 outside inner and 0 inside inner if opposite orientation!
-            // Bridge cleanly at index 0 -> inner[0] -> reversed inner -> outer[0], which makes ONE valid single closed polygon!
-            inner.reverse();
-            let mut ribbon = Vec::with_capacity(outer.len() + inner.len() + 2);
-            ribbon.push(outer[0]);
-            ribbon.extend_from_slice(&outer[1..]);
-            ribbon.push(outer[0]);
-            ribbon.push(inner[0]);
-            ribbon.extend_from_slice(&inner[1..]);
-            ribbon.push(inner[0]);
-            return ribbon;
-        }
-        return outer;
-    }
-
-    // Open stroke chain
-    let d0 = dir_of(0);
-    let n0 = left_n(d0);
-    let p_start = pts[0];
-    let start_l = [p_start[0] + n0[0] * half_w, p_start[1] + n0[1] * half_w];
-    let start_r = [p_start[0] - n0[0] * half_w, p_start[1] - n0[1] * half_w];
-    left_side.push(start_l);
-    right_side.push(start_r);
-
-    for i in 1..seg_count {
-        let d_prev = dir_of(i - 1);
-        let d_next = dir_of(i);
-        let p = pts[i];
-        append_join_pts(&mut left_side, p, d_prev, d_next, left_n(d_prev), left_n(d_next), half_w, join, miter_limit, true);
-        append_join_pts(&mut right_side, p, d_prev, d_next, [-left_n(d_prev)[0], -left_n(d_prev)[1]], [-left_n(d_next)[0], -left_n(d_next)[1]], half_w, join, miter_limit, false);
-    }
-
-    let d_last = dir_of(seg_count - 1);
-    let n_last = left_n(d_last);
-    let p_end = pts[n - 1];
-    let end_l = [p_end[0] + n_last[0] * half_w, p_end[1] + n_last[1] * half_w];
-    let end_r = [p_end[0] - n_last[0] * half_w, p_end[1] - n_last[1] * half_w];
-
-    let mut poly = left_side;
-    match cap {
-        1 => {
-            append_arc(&mut poly, p_end, end_l, end_r, half_w, 10);
-        }
-        2 => {
-            poly.push([end_l[0] + d_last[0] * half_w, end_l[1] + d_last[1] * half_w]);
-            poly.push([end_r[0] + d_last[0] * half_w, end_r[1] + d_last[1] * half_w]);
-        }
-        _ => {
-            poly.push(end_l);
-            poly.push(end_r);
-        }
-    }
-    right_side.reverse();
-    poly.extend_from_slice(&right_side);
-    match cap {
-        1 => {
-            append_arc(&mut poly, p_start, start_r, start_l, half_w, 10);
-        }
-        2 => {
-            poly.push([start_r[0] - d0[0] * half_w, start_r[1] - d0[1] * half_w]);
-            poly.push([start_l[0] - d0[0] * half_w, start_l[1] - d0[1] * half_w]);
-        }
-        _ => {}
-    }
-    dedup_consecutive(&mut poly, 1e-4);
-    poly
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_join_pts(
-    out: &mut Vec<[f64; 2]>,
-    p: [f64; 2],
-    d1: [f64; 2],
-    d2: [f64; 2],
-    n1: [f64; 2],
-    n2: [f64; 2],
-    half_w: f64,
-    join: u8,
-    miter_limit: f64,
-    is_left_side: bool,
-) {
-    let cross = d1[0] * d2[1] - d1[1] * d2[0];
-    let outer_turn = if is_left_side { cross < -1e-4 } else { cross > 1e-4 };
-    let p1 = [p[0] + n1[0] * half_w, p[1] + n1[1] * half_w];
-    let p2 = [p[0] + n2[0] * half_w, p[1] + n2[1] * half_w];
-    if !outer_turn {
-        out.push(p1);
-        out.push(p2);
-        return;
-    }
-    match join {
-        1 => {
-            out.push(p1);
-            append_arc(out, p, p1, p2, half_w, 8);
-            out.push(p2);
-        }
-        2 => {
-            out.push(p1);
-            out.push(p2);
-        }
-        _ => {
-            // Miter
-            let denom = n1[0] * d2[0] + n1[1] * d2[1];
-            if denom.abs() > 1e-5 {
-                let miter_v = [n1[0] + n2[0], n1[1] + n2[1]];
-                let ml = miter_v[0].hypot(miter_v[1]);
-                let half_sin = (1.0 + d1[0] * d2[0] + d1[1] * d2[1]) * 0.5;
-                let ratio = if half_sin > 1e-6 { 1.0 / half_sin.sqrt() } else { 999.0 };
-                if ratio <= miter_limit && ml > 1e-5 {
-                    let scale = half_w / half_sin.sqrt();
-                    let u = [miter_v[0] / ml, miter_v[1] / ml];
-                    out.push([p[0] + u[0] * scale, p[1] + u[1] * scale]);
-                    return;
+        let len = dx.hypot(dy);
+        if len > 1e-6 {
+            let d = [dx / len, dy / len];
+            let ln = [-d[1], d[0]];
+            let mut a0 = a;
+            let mut b0 = b;
+            if !chain.closed && cap == 2 {
+                if i == 0 {
+                    a0 = [a[0] - d[0] * half_w, a[1] - d[1] * half_w];
+                }
+                if i + 1 == seg_count {
+                    b0 = [b[0] + d[0] * half_w, b[1] + d[1] * half_w];
                 }
             }
-            out.push(p1);
-            out.push(p2);
+            out.push(vec![
+                [a0[0] + ln[0] * half_w, a0[1] + ln[1] * half_w],
+                [b0[0] + ln[0] * half_w, b0[1] + ln[1] * half_w],
+                [b0[0] - ln[0] * half_w, b0[1] - ln[1] * half_w],
+                [a0[0] - ln[0] * half_w, a0[1] - ln[1] * half_w],
+            ]);
+            dirs.push(d);
+        } else {
+            dirs.push([1.0, 0.0]);
         }
     }
-}
 
-fn append_arc(out: &mut Vec<[f64; 2]>, c: [f64; 2], a: [f64; 2], b: [f64; 2], r: f64, steps: usize) {
-    let ang0 = (a[1] - c[1]).atan2(a[0] - c[0]);
-    let ang1 = (b[1] - c[1]).atan2(b[0] - c[0]);
-    let mut da = ang1 - ang0;
-    if da > std::f64::consts::PI {
-        da -= 2.0 * std::f64::consts::PI;
-    } else if da < -std::f64::consts::PI {
-        da += 2.0 * std::f64::consts::PI;
+    // Add simple convex joins at every corner (no inner offset self-intersections!)
+    let corner_range = if chain.closed { 0..n } else { 1..seg_count };
+    for i in corner_range {
+        let prev_i = if i == 0 { seg_count - 1 } else { i - 1 };
+        let d1 = dirs[prev_i];
+        let d2 = dirs[i];
+        let dot = d1[0] * d2[0] + d1[1] * d2[1];
+        if dot > 0.99998 {
+            continue;
+        }
+        let p = pts[i];
+        if join == 1 {
+            out.push(circle_poly(p, half_w, 12));
+        } else {
+            let cross = d1[0] * d2[1] - d1[1] * d2[0];
+            if cross.abs() > 1e-5 {
+                let sign = if cross < 0.0 { 1.0 } else { -1.0 };
+                let n1 = [-d1[1] * sign, d1[0] * sign];
+                let n2 = [-d2[1] * sign, d2[0] * sign];
+                let p1 = [p[0] + n1[0] * half_w, p[1] + n1[1] * half_w];
+                let p2 = [p[0] + n2[0] * half_w, p[1] + n2[1] * half_w];
+                if join == 0 {
+                    let miter_v = [n1[0] + n2[0], n1[1] + n2[1]];
+                    let ml = miter_v[0].hypot(miter_v[1]);
+                    let half_sin = ((1.0 + dot) * 0.5).max(0.0);
+                    if half_sin > 1e-6 && (1.0 / half_sin.sqrt()) <= miter_limit && ml > 1e-6 {
+                        let scale = half_w / half_sin.sqrt();
+                        let u = [miter_v[0] / ml, miter_v[1] / ml];
+                        let m_pt = [p[0] + u[0] * scale, p[1] + u[1] * scale];
+                        out.push(vec![p, p1, m_pt, p2]);
+                        continue;
+                    }
+                }
+                out.push(vec![p, p1, p2]);
+            }
+        }
     }
-    for s in 1..steps {
-        let ang = ang0 + da * (s as f64 / steps as f64);
-        out.push([c[0] + r * ang.cos(), c[1] + r * ang.sin()]);
+
+    if !chain.closed && cap == 1 {
+        out.push(circle_poly(pts[0], half_w, 12));
+        out.push(circle_poly(pts[n - 1], half_w, 12));
     }
 }
 
@@ -1749,18 +1769,18 @@ fn layer_bbox(polys: &[Vec<[f64; 2]>]) -> [f64; 4] {
     bx
 }
 
-fn point_in_layer(layer: &PaintLayer, p: [f64; 2]) -> bool {
-    if p[0] < layer.bbox[0] - 1e-4
-        || p[0] > layer.bbox[2] + 1e-4
-        || p[1] < layer.bbox[1] - 1e-4
-        || p[1] > layer.bbox[3] + 1e-4
+fn point_in_polys_rule(polys: &[Vec<[f64; 2]>], rule: PaintRule, bbox: [f64; 4], p: [f64; 2]) -> bool {
+    if p[0] < bbox[0] - 1e-4
+        || p[0] > bbox[2] + 1e-4
+        || p[1] < bbox[1] - 1e-4
+        || p[1] > bbox[3] + 1e-4
     {
         return false;
     }
-    match layer.rule {
+    match rule {
         PaintRule::EvenOdd => {
             let mut inside = false;
-            for poly in &layer.polygons {
+            for poly in polys {
                 if point_in_poly_evenodd(poly, p) {
                     inside = !inside;
                 }
@@ -1769,12 +1789,21 @@ fn point_in_layer(layer: &PaintLayer, p: [f64; 2]) -> bool {
         }
         PaintRule::NonZero => {
             let mut wind = 0i32;
-            for poly in &layer.polygons {
+            for poly in polys {
                 wind += poly_winding(poly, p);
             }
             wind != 0
         }
     }
+}
+
+fn point_in_layer(layer: &PaintLayer, p: [f64; 2]) -> bool {
+    for clip in &layer.clips {
+        if !point_in_polys_rule(&clip.polygons, clip.rule, clip.bbox, p) {
+            return false;
+        }
+    }
+    point_in_polys_rule(&layer.polygons, layer.rule, layer.bbox, p)
 }
 
 fn point_in_poly_evenodd(poly: &[[f64; 2]], p: [f64; 2]) -> bool {
@@ -1835,27 +1864,35 @@ fn build_unified_geometry(layers: &[PaintLayer]) -> FittedGeometry {
     let mut g_max_x = f64::NEG_INFINITY;
     let mut g_max_y = f64::NEG_INFINITY;
 
+    let mut add_poly_segs = |poly: &[[f64; 2]]| {
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            if dist2(a, b) <= 1e-10 {
+                continue;
+            }
+            g_min_x = g_min_x.min(a[0]).min(b[0]);
+            g_min_y = g_min_y.min(a[1]).min(b[1]);
+            g_max_x = g_max_x.max(a[0]).max(b[0]);
+            g_max_y = g_max_y.max(a[1]).max(b[1]);
+            segs.push(Seg {
+                a,
+                b,
+                min_x: a[0].min(b[0]),
+                min_y: a[1].min(b[1]),
+                max_x: a[0].max(b[0]),
+                max_y: a[1].max(b[1]),
+            });
+        }
+    };
     for layer in layers {
         for poly in &layer.polygons {
-            let n = poly.len();
-            for i in 0..n {
-                let a = poly[i];
-                let b = poly[(i + 1) % n];
-                if dist2(a, b) <= 1e-10 {
-                    continue;
-                }
-                g_min_x = g_min_x.min(a[0]).min(b[0]);
-                g_min_y = g_min_y.min(a[1]).min(b[1]);
-                g_max_x = g_max_x.max(a[0]).max(b[0]);
-                g_max_y = g_max_y.max(a[1]).max(b[1]);
-                segs.push(Seg {
-                    a,
-                    b,
-                    min_x: a[0].min(b[0]),
-                    min_y: a[1].min(b[1]),
-                    max_x: a[0].max(b[0]),
-                    max_y: a[1].max(b[1]),
-                });
+            add_poly_segs(poly);
+        }
+        for clip in &layer.clips {
+            for poly in &clip.polygons {
+                add_poly_segs(poly);
             }
         }
     }
@@ -1984,7 +2021,7 @@ fn build_unified_geometry(layers: &[PaintLayer]) -> FittedGeometry {
 
     // 3. Probe left and right of every unique split segment's midpoint -> keep ink boundary edges
     let mut boundary_edges: Vec<(usize, usize)> = Vec::new();
-    for (u, v) in cand_edges {
+    for &(u, v) in &cand_edges {
         let a = vertices[u];
         let b = vertices[v];
         let dx = b[0] - a[0];
@@ -1997,31 +2034,27 @@ fn build_unified_geometry(layers: &[PaintLayer]) -> FittedGeometry {
         let gx = ((mid_pt[0] - g_min_x) / cell).floor() as i32;
         let gy = ((mid_pt[1] - g_min_y) / cell).floor() as i32;
 
-        // Check nearest non-incident edge to clamp probe delta safely inside narrow slits
+        // Check nearest non-incident split edge in neighboring cells so delta never crosses narrow truss gaps
         let mut min_other_d2 = f64::INFINITY;
         for oy in (gy - 1)..=(gy + 1) {
             for ox in (gx - 1)..=(gx + 1) {
                 if let Some(list) = edge_grid.get(&(ox, oy)) {
                     for &k in list {
-                        // Look up via vertices check
-                        let _ = k;
+                        let (cu, cv) = cand_edges[k];
+                        if (cu == u && cv == v) || (cu == v && cv == u) {
+                            continue;
+                        }
+                        let d2 = point_to_seg_dist2(mid_pt, vertices[cu], vertices[cv]);
+                        if d2 > 1e-12 {
+                            min_other_d2 = min_other_d2.min(d2);
+                        }
                     }
-                }
-            }
-        }
-        // Fast local layer check against nearby raw segments (not matching u/v direction on this line)
-        if let Some(list) = grid.get(&(gx, gy)) {
-            for &si in list {
-                let sg = segs[si];
-                let d2 = point_to_seg_dist2(mid_pt, sg.a, sg.b);
-                if d2 > 1e-10 {
-                    min_other_d2 = min_other_d2.min(d2);
                 }
             }
         }
 
         let safe_near = min_other_d2.sqrt() * 0.25;
-        let delta = (len * 0.05).min(safe_near).min(1e-2).max(1e-5);
+        let delta = (len * 0.05).min(safe_near).min(1e-2).max(1e-6);
         // Unit normal pointing RIGHT in Y-down if vector goes RIGHT (+x -> n_right = (0, +1))
         let n_unit = [-dy / len, dx / len];
         let p_a = [mid_pt[0] + n_unit[0] * delta, mid_pt[1] + n_unit[1] * delta];
@@ -2416,28 +2449,39 @@ pub fn import_pdf_vector_page(bytes: &[u8], page_index: usize) -> Result<PdfVect
     let mut idx = 0usize;
     while idx < collector.ops.len() {
         match &collector.ops[idx] {
-            RecordedOp::Fill { subpaths, rule, is_white } => {
+            RecordedOp::Fill { subpaths, rule, is_white, clips } => {
                 layers.push(PaintLayer {
                     polygons: subpaths.clone(),
                     rule: *rule,
                     is_white: *is_white,
                     bbox: layer_bbox(subpaths),
+                    clips: clips.clone(),
                 });
                 idx += 1;
             }
-            RecordedOp::Stroke { width_px, cap, join, miter, is_white, .. } => {
+            RecordedOp::Stroke { width_px, cap, join, miter, is_white, clips, .. } => {
                 let target_w = *width_px;
                 let target_cap = *cap;
                 let target_join = *join;
                 let target_miter = *miter;
                 let target_white = *is_white;
+                let target_clips = clips.clone();
+                let same_clips = |c2: &[ClipMask]| -> bool {
+                    c2.len() == target_clips.len()
+                        && c2.iter().zip(target_clips.iter()).all(|(a, b)| a.bbox == b.bbox && a.rule == b.rule)
+                };
 
                 let mut chains: Vec<PolyChain> = Vec::new();
                 while idx < collector.ops.len() {
-                    if let RecordedOp::Stroke { subpaths, width_px: w2, cap: c2, join: j2, is_white: iw2, .. } = &collector.ops[idx] {
-                        if (*w2 - target_w).abs() <= 0.15 && *c2 == target_cap && *j2 == target_join && *iw2 == target_white {
+                    if let RecordedOp::Stroke { subpaths, width_px: w2, cap: c2, join: j2, is_white: iw2, clips: cl2, .. } = &collector.ops[idx] {
+                        if (*w2 - target_w).abs() <= 0.15
+                            && *c2 == target_cap
+                            && *j2 == target_join
+                            && *iw2 == target_white
+                            && same_clips(cl2)
+                        {
                             for sp in subpaths {
-                                let pts = flatten_subpath(sp, 0.06);
+                                let pts = flatten_subpath(sp, 0.04);
                                 if !pts.is_empty() {
                                     chains.push(PolyChain { pts, closed: sp.closed });
                                 }
@@ -2449,21 +2493,21 @@ pub fn import_pdf_vector_page(bytes: &[u8], page_index: usize) -> Result<PdfVect
                     break;
                 }
 
-                let stitch_tol = (target_w * 0.48).max(0.75);
+                let stitch_tol = (target_w * 0.25).min(0.25).max(0.05);
                 let (stitched, joins) = stitch_polylines(chains, stitch_tol);
                 stitched_joins += joins;
-                let half_w = (target_w * 0.5).max(0.25);
-                let expanded: Vec<Vec<[f64; 2]>> = stitched
-                    .iter()
-                    .map(|ch| expand_chain_stroke(ch, half_w, target_cap, target_join, target_miter))
-                    .filter(|p| p.len() >= 3)
-                    .collect();
+                let half_w = (target_w * 0.5).max(0.22);
+                let mut expanded: Vec<Vec<[f64; 2]>> = Vec::new();
+                for ch in &stitched {
+                    expand_chain_to_convex_parts(ch, half_w, target_cap, target_join, target_miter, &mut expanded);
+                }
                 if !expanded.is_empty() {
                     layers.push(PaintLayer {
                         bbox: layer_bbox(&expanded),
                         polygons: expanded,
                         rule: PaintRule::NonZero,
                         is_white: target_white,
+                        clips: target_clips,
                     });
                 }
             }
@@ -2562,5 +2606,35 @@ mod tests {
         let pdf = build_test_pdf(stream, false);
         let err = import_pdf_vector_page(&pdf, 0).unwrap_err();
         assert!(err.contains("Растр"));
+    }
+
+    #[test]
+    fn sharp_acute_truss_triangles_preserve_white_interiors() {
+        // Closed acute triangle (truss bay) + crossing diagonal bar stroked with miter join
+        let stream = "\
+            2 w 0 j 10 M 0 0 0 RG\n\
+            10 10 m 90 35 l 15 55 l h S\n\
+            10 55 m 90 35 l 15 90 l h S\n";
+        let pdf = build_test_pdf(stream, false);
+        let res = import_pdf_vector_page(&pdf, 0).expect("acute truss must parse");
+        // Must have outer hull + at least 2 white triangular interior holes!
+        let holes = res.geometry.regions.iter().filter(|r| r.parent >= 0 && r.bgra == [255, 255, 255, 255]).count();
+        assert!(holes >= 2, "acute triangle interiors must remain white holes (got {holes})");
+    }
+
+    #[test]
+    fn clipping_path_restricts_stroked_grid_to_clip_bounds() {
+        let stream = "\
+            q\n\
+            20 20 60 60 re W n\n\
+            2 w 0 0 0 RG\n\
+            0 50 m 100 50 l S\n\
+            Q\n";
+        let pdf = build_test_pdf(stream, false);
+        let res = import_pdf_vector_page(&pdf, 0).expect("clipped line must parse");
+        let min_x = res.geometry.nodes.iter().map(|n| n.x).fold(f64::INFINITY, f64::min);
+        let max_x = res.geometry.nodes.iter().map(|n| n.x).fold(f64::NEG_INFINITY, f64::max);
+        // MediaBox is 100pt -> 20..80pt is 20%..80% of res.width
+        assert!(min_x >= res.width as f64 * 0.19 && max_x <= res.width as f64 * 0.81, "clip must constrain stroke ({min_x}..{max_x} in {})", res.width);
     }
 }

@@ -3701,7 +3701,7 @@ dependencies = [
 
 [[package]]
 name = "openvector"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "base64",
  "cc",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "openvector-cli"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "base64",
  "ctrlc",
@@ -3731,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "openvector-gui"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "base64",
  "core-foundation-sys",
@@ -3752,7 +3752,7 @@ dependencies = [
 
 [[package]]
 name = "openvector-node"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "napi",
  "napi-build",

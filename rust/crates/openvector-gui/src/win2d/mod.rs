@@ -251,6 +251,17 @@ struct DocumentTab {
     selected_regions: Vec<u64>,
     isolate_region_preview: bool,
     fill_color: [u8; 3],
+    contour_color: u32,
+    overlay_color: u32,
+    overlay_enabled: bool,
+    overlay_only_original: bool,
+    overlay_only_vector: bool,
+    overlay_opacity: f32,
+    show_paths: bool,
+    path_stroke_width: i32,
+    compare_mode: CompareMode,
+    toggle_show_original: bool,
+    palette_target: PaletteTarget,
     vector_applied: bool,
     history: Vec<Snapshot>,
     history_index: usize,
@@ -302,6 +313,7 @@ enum HitAction {
     Undo,
     Redo,
     ResetSettings,
+    ResetLeftSettings,
     RestoreOriginal,
     Splitter,
     CanvasPane(usize),
@@ -516,6 +528,17 @@ impl AppState {
             tab.selected_regions = self.selected_regions.clone();
             tab.isolate_region_preview = self.isolate_region_preview;
             tab.fill_color = self.fill_color;
+            tab.contour_color = self.contour_color;
+            tab.overlay_color = self.overlay_color;
+            tab.overlay_enabled = self.overlay_enabled;
+            tab.overlay_only_original = self.overlay_only_original;
+            tab.overlay_only_vector = self.overlay_only_vector;
+            tab.overlay_opacity = self.overlay_opacity;
+            tab.show_paths = self.show_paths;
+            tab.path_stroke_width = self.path_stroke_width;
+            tab.compare_mode = self.compare_mode;
+            tab.toggle_show_original = self.toggle_show_original;
+            tab.palette_target = self.palette_target;
             tab.vector_applied = self.vector_applied;
             tab.history = self.history.clone();
             tab.history_index = self.history_index;
@@ -546,6 +569,17 @@ impl AppState {
         self.selected_regions = tab.selected_regions;
         self.isolate_region_preview = tab.isolate_region_preview;
         self.fill_color = tab.fill_color;
+        self.contour_color = tab.contour_color;
+        self.overlay_color = tab.overlay_color;
+        self.overlay_enabled = tab.overlay_enabled;
+        self.overlay_only_original = tab.overlay_only_original;
+        self.overlay_only_vector = tab.overlay_only_vector;
+        self.overlay_opacity = tab.overlay_opacity;
+        self.show_paths = tab.show_paths;
+        self.path_stroke_width = tab.path_stroke_width;
+        self.compare_mode = tab.compare_mode;
+        self.toggle_show_original = tab.toggle_show_original;
+        self.palette_target = tab.palette_target;
         self.vector_applied = tab.vector_applied;
         self.history = tab.history;
         self.history_index = tab.history_index;
@@ -586,6 +620,18 @@ impl AppState {
             self.regions.clear();
             self.selected_regions.clear();
             self.isolate_region_preview = false;
+            self.fill_color = [0, 0, 0];
+            self.contour_color = DEFAULT_CONTOUR_COLOR;
+            self.overlay_color = 0xef4444;
+            self.overlay_enabled = true;
+            self.overlay_only_original = false;
+            self.overlay_only_vector = false;
+            self.overlay_opacity = 0.60;
+            self.show_paths = false;
+            self.path_stroke_width = 1;
+            self.compare_mode = CompareMode::SideBySide;
+            self.toggle_show_original = false;
+            self.palette_target = PaletteTarget::Fill;
             self.vector_applied = false;
             self.region_draw = None;
             self.region_manip = None;
@@ -873,7 +919,7 @@ impl AppState {
             let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
             let path_str = String::from_utf16_lossy(&buf[..len]);
             if !path_str.is_empty() {
-                self.open_file(PathBuf::from(path_str));
+                self.open_or_focus_file(PathBuf::from(path_str));
             }
         }
     }
@@ -1147,6 +1193,17 @@ impl AppState {
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
                             fill_color: [0, 0, 0],
+                            contour_color: DEFAULT_CONTOUR_COLOR,
+                            overlay_color: 0xef4444,
+                            overlay_enabled: true,
+                            overlay_only_original: false,
+                            overlay_only_vector: false,
+                            overlay_opacity: 0.60,
+                            show_paths: false,
+                            path_stroke_width: 1,
+                            compare_mode: self.compare_mode,
+                            toggle_show_original: false,
+                            palette_target: PaletteTarget::Fill,
                             vector_applied: true,
                             history: Vec::new(),
                             history_index: 0,
@@ -1161,6 +1218,15 @@ impl AppState {
                     self.selected_regions.clear();
                     self.isolate_region_preview = false;
                     self.fill_color = [0, 0, 0];
+                    self.contour_color = DEFAULT_CONTOUR_COLOR;
+                    self.overlay_color = 0xef4444;
+                    self.overlay_enabled = true;
+                    self.overlay_only_original = false;
+                    self.overlay_only_vector = false;
+                    self.overlay_opacity = 0.60;
+                    self.show_paths = false;
+                    self.path_stroke_width = 1;
+                    self.toggle_show_original = false;
                     self.vector_applied = true;
                     self.pure_vector_pdf = true;
                     self.palette_target = PaletteTarget::Fill;
@@ -1193,6 +1259,17 @@ impl AppState {
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
                             fill_color: [0, 0, 0],
+                            contour_color: DEFAULT_CONTOUR_COLOR,
+                            overlay_color: 0xef4444,
+                            overlay_enabled: true,
+                            overlay_only_original: false,
+                            overlay_only_vector: false,
+                            overlay_opacity: 0.60,
+                            show_paths: false,
+                            path_stroke_width: 1,
+                            compare_mode: self.compare_mode,
+                            toggle_show_original: false,
+                            palette_target: PaletteTarget::Fill,
                             vector_applied: true,
                             history: self.history.clone(),
                             history_index: 0,
@@ -1226,6 +1303,17 @@ impl AppState {
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
                             fill_color: [0, 0, 0],
+                            contour_color: DEFAULT_CONTOUR_COLOR,
+                            overlay_color: 0xef4444,
+                            overlay_enabled: true,
+                            overlay_only_original: false,
+                            overlay_only_vector: false,
+                            overlay_opacity: 0.60,
+                            show_paths: false,
+                            path_stroke_width: 1,
+                            compare_mode: self.compare_mode,
+                            toggle_show_original: false,
+                            palette_target: PaletteTarget::Fill,
                             vector_applied: false,
                             history: Vec::new(),
                             history_index: 0,
@@ -1239,6 +1327,16 @@ impl AppState {
                     self.selected_regions.clear();
                     self.isolate_region_preview = false;
                     self.fill_color = [0, 0, 0];
+                    self.contour_color = DEFAULT_CONTOUR_COLOR;
+                    self.overlay_color = 0xef4444;
+                    self.overlay_enabled = true;
+                    self.overlay_only_original = false;
+                    self.overlay_only_vector = false;
+                    self.overlay_opacity = 0.60;
+                    self.show_paths = false;
+                    self.path_stroke_width = 1;
+                    self.toggle_show_original = false;
+                    self.palette_target = PaletteTarget::Fill;
                     self.vector_applied = false;
                     self.pure_vector_pdf = false;
                     self.vector_vp_cache = None;
@@ -1270,6 +1368,17 @@ impl AppState {
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
                             fill_color: [0, 0, 0],
+                            contour_color: DEFAULT_CONTOUR_COLOR,
+                            overlay_color: 0xef4444,
+                            overlay_enabled: true,
+                            overlay_only_original: false,
+                            overlay_only_vector: false,
+                            overlay_opacity: 0.60,
+                            show_paths: false,
+                            path_stroke_width: 1,
+                            compare_mode: self.compare_mode,
+                            toggle_show_original: false,
+                            palette_target: PaletteTarget::Fill,
                             vector_applied: false,
                             history: self.history.clone(),
                             history_index: 0,
@@ -1295,9 +1404,11 @@ impl AppState {
                     elapsed_ms,
                     contours,
                 } => {
-                    if gen_id >= self.latest_gen {
-                        self.busy = false;
+                    if gen_id < self.latest_gen {
+                        continue;
                     }
+                    self.latest_gen = gen_id;
+                    self.busy = false;
                     self.vector_vp_cache = None;
                     self.result_w = result_w;
                     self.result_h = result_h;
@@ -1366,13 +1477,20 @@ impl AppState {
         if self.result_w == 0 || self.result_h == 0 {
             return;
         }
+        let tint_color = if self.vector_applied {
+            ((self.fill_color[0] as u32) << 16)
+                | ((self.fill_color[1] as u32) << 8)
+                | (self.fill_color[2] as u32)
+        } else {
+            self.overlay_color
+        };
         if let Some((cached_mask, cached_color, _)) = &self.overlay_cache {
-            if Arc::ptr_eq(cached_mask, mask) && *cached_color == self.overlay_color {
+            if Arc::ptr_eq(cached_mask, mask) && *cached_color == tint_color {
                 return;
             }
         }
-        if let Some(bmp) = OverlayBitmap::from_mask(screen_dc, self.result_w, self.result_h, mask, self.overlay_color) {
-            self.overlay_cache = Some((mask.clone(), self.overlay_color, bmp));
+        if let Some(bmp) = OverlayBitmap::from_mask(screen_dc, self.result_w, self.result_h, mask, tint_color) {
+            self.overlay_cache = Some((mask.clone(), tint_color, bmp));
         }
     }
 
@@ -1604,6 +1722,37 @@ impl AppState {
                 self.push_history();
                 self.request_trace(true);
             }
+            HitAction::ResetLeftSettings => {
+                let had_regions = !self.regions.is_empty();
+                self.compare_mode = CompareMode::SideBySide;
+                self.toggle_show_original = false;
+                self.overlay_enabled = true;
+                self.overlay_only_original = false;
+                self.overlay_only_vector = false;
+                self.overlay_color = 0xef4444;
+                self.overlay_opacity = 0.60;
+                self.show_paths = false;
+                self.path_stroke_width = 1;
+                self.contour_color = DEFAULT_CONTOUR_COLOR;
+                self.tool = Tool::Pan;
+                self.region_shape = RegionShape::Rect;
+                self.region_draw = None;
+                self.region_manip = None;
+                self.selected_regions.clear();
+                self.isolate_region_preview = false;
+                self.regions.clear();
+                self.compute_layout();
+                if self.source.is_some() {
+                    self.fit();
+                }
+                if had_regions {
+                    self.push_history();
+                    self.request_trace(true);
+                } else {
+                    self.status_error = false;
+                    self.status = "Настройки левой панели сброшены".into();
+                }
+            }
             HitAction::DeleteAllRegions => {
                 if !self.regions.is_empty() {
                     self.regions.clear();
@@ -1812,6 +1961,10 @@ impl AppState {
                     self.vector_applied = true;
                     self.fill_color = [0, 0, 0];
                     self.palette_target = PaletteTarget::Fill;
+                    if self.compare_mode == CompareMode::Overlay {
+                        self.overlay_enabled = true;
+                        self.overlay_only_original = false;
+                    }
                     self.refresh_preview_colors();
                     self.push_history();
                     self.status_error = false;
@@ -1831,6 +1984,37 @@ impl AppState {
                 self.push_history();
                 self.request_trace(true);
             }
+            HitAction::ResetLeftSettings => {
+                let had_regions = !self.regions.is_empty();
+                self.compare_mode = CompareMode::SideBySide;
+                self.toggle_show_original = false;
+                self.overlay_enabled = true;
+                self.overlay_only_original = false;
+                self.overlay_only_vector = false;
+                self.overlay_color = 0xef4444;
+                self.overlay_opacity = 0.60;
+                self.show_paths = false;
+                self.path_stroke_width = 1;
+                self.contour_color = DEFAULT_CONTOUR_COLOR;
+                self.tool = Tool::Pan;
+                self.region_shape = RegionShape::Rect;
+                self.region_draw = None;
+                self.region_manip = None;
+                self.selected_regions.clear();
+                self.isolate_region_preview = false;
+                self.regions.clear();
+                self.compute_layout();
+                if self.source.is_some() {
+                    self.fit();
+                }
+                if had_regions {
+                    self.push_history();
+                    self.request_trace(true);
+                } else {
+                    self.status_error = false;
+                    self.status = "Настройки левой панели сброшены".into();
+                }
+            }
             HitAction::ToggleSubpixelSnap => {
                 if !self.selected_regions.is_empty() {
                     for r in &mut self.regions {
@@ -1844,6 +2028,37 @@ impl AppState {
                 }
                 self.push_history();
                 self.request_trace(true);
+            }
+            HitAction::ResetLeftSettings => {
+                let had_regions = !self.regions.is_empty();
+                self.compare_mode = CompareMode::SideBySide;
+                self.toggle_show_original = false;
+                self.overlay_enabled = true;
+                self.overlay_only_original = false;
+                self.overlay_only_vector = false;
+                self.overlay_color = 0xef4444;
+                self.overlay_opacity = 0.60;
+                self.show_paths = false;
+                self.path_stroke_width = 1;
+                self.contour_color = DEFAULT_CONTOUR_COLOR;
+                self.tool = Tool::Pan;
+                self.region_shape = RegionShape::Rect;
+                self.region_draw = None;
+                self.region_manip = None;
+                self.selected_regions.clear();
+                self.isolate_region_preview = false;
+                self.regions.clear();
+                self.compute_layout();
+                if self.source.is_some() {
+                    self.fit();
+                }
+                if had_regions {
+                    self.push_history();
+                    self.request_trace(true);
+                } else {
+                    self.status_error = false;
+                    self.status = "Настройки левой панели сброшены".into();
+                }
             }
             HitAction::ToggleAdvanced => {
                 self.show_advanced = !self.show_advanced;
@@ -1899,6 +2114,37 @@ impl AppState {
                 }
                 self.push_history();
                 self.request_trace(true);
+            }
+            HitAction::ResetLeftSettings => {
+                let had_regions = !self.regions.is_empty();
+                self.compare_mode = CompareMode::SideBySide;
+                self.toggle_show_original = false;
+                self.overlay_enabled = true;
+                self.overlay_only_original = false;
+                self.overlay_only_vector = false;
+                self.overlay_color = 0xef4444;
+                self.overlay_opacity = 0.60;
+                self.show_paths = false;
+                self.path_stroke_width = 1;
+                self.contour_color = DEFAULT_CONTOUR_COLOR;
+                self.tool = Tool::Pan;
+                self.region_shape = RegionShape::Rect;
+                self.region_draw = None;
+                self.region_manip = None;
+                self.selected_regions.clear();
+                self.isolate_region_preview = false;
+                self.regions.clear();
+                self.compute_layout();
+                if self.source.is_some() {
+                    self.fit();
+                }
+                if had_regions {
+                    self.push_history();
+                    self.request_trace(true);
+                } else {
+                    self.status_error = false;
+                    self.status = "Настройки левой панели сброшены".into();
+                }
             }
             HitAction::RestoreOriginal => {
                 if let Some(first) = self.history.first().cloned() {
@@ -2161,15 +2407,18 @@ impl AppState {
         }
 
         let overlay_mode = self.compare_mode == CompareMode::Overlay;
+        let solid_applied_overlay = overlay_mode
+            && self.vector_applied
+            && (self.overlay_only_vector || (self.overlay_enabled && !self.overlay_only_original && self.overlay_opacity >= 0.995));
         let show_orig = match self.compare_mode {
             CompareMode::SideBySide => pane_idx == 0,
             CompareMode::Toggle => self.toggle_show_original,
-            CompareMode::Overlay => !self.overlay_only_vector,
+            CompareMode::Overlay => !self.overlay_only_vector && !solid_applied_overlay,
         };
 
         if show_orig {
             blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.display_w as i32, src.display_h as i32, &src.display_bgra);
-        } else if !overlay_mode {
+        } else if !overlay_mode || solid_applied_overlay {
             if self.vector_applied && paper.w > 0 && paper.h > 0 {
                 if let Some(geo) = self.geometry.clone() {
                     let local_ox = self.view.origin_x + vp.x as f64 - paper.x as f64;
@@ -2229,7 +2478,7 @@ impl AppState {
             }
         }
 
-        if overlay_mode && self.overlay_enabled && !self.overlay_only_original {
+        if overlay_mode && self.overlay_enabled && !self.overlay_only_original && !solid_applied_overlay {
             if let Some((_, _, ref overlay_bmp)) = self.overlay_cache {
                 blend_overlay_image(mem_dc, vp, px, py, pw, ph, overlay_bmp, self.overlay_opacity);
             }
@@ -2238,12 +2487,7 @@ impl AppState {
         let draw_contours = self.show_paths && (self.compare_mode != CompareMode::SideBySide || pane_idx == 1);
         if draw_contours {
             if let Some(geo) = &self.geometry {
-                let stroke = if overlay_mode {
-                    if self.overlay_color == 0x000000 { 0xef4444 } else { self.overlay_color }
-                } else {
-                    self.contour_color
-                };
-                paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, stroke, self.path_stroke_width);
+                paint_vector_contours(mem_dc, vp, self.view.origin_x, self.view.origin_y, self.view.zoom, geo, self.contour_color, self.path_stroke_width);
             }
         }
 
@@ -2521,6 +2765,8 @@ impl AppState {
         y += 28;
         self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "1 пикс.", self.geometry.is_some(), self.path_stroke_width == 1, false, HitAction::SetPathStrokeWidth(1));
         self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "2 пикс.", self.geometry.is_some(), self.path_stroke_width == 2, false, HitAction::SetPathStrokeWidth(2));
+        y += 28;
+        self.draw_btn(next_id, hover, Rect::new(x, y, pw, 25), "Сбросить настройки", true, false, false, HitAction::ResetLeftSettings);
         y += 30;
 
         draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (CTRL+КЛИК)", MUTED, DT_LEFT | DT_SINGLELINE);
