@@ -235,6 +235,7 @@ struct PdfModal {
     preview: Option<(usize, usize, Arc<Vec<u8>>)>,
 }
 
+#[derive(Clone)]
 struct DocumentTab {
     source: LoadedImage,
     result_w: usize,

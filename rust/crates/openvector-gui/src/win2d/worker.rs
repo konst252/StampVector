@@ -120,7 +120,7 @@ pub enum WorkerEvent {
     },
     PdfVectorLoaded {
         image: LoadedImage,
-        geometry: Arc<FittedGeometry>>,
+        geometry: Arc<FittedGeometry>,
         result_w: usize,
         result_h: usize,
         result_bgra: Arc<Vec<u8>>,
