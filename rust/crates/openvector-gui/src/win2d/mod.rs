@@ -9,15 +9,16 @@ use std::{
 };
 use openvector::{
     contour_fitting::FittedGeometry,
-    pdf::export_stamp_pdf_with_color,
+    pdf::export_stamp_pdf_with_physical_size,
     pdf_input::PdfInfo,
+    pixel_input::{MM_PER_INCH, POINTS_PER_INCH},
     stamp_trace::{
-        detect_region_object_center_from_luma, export_stamp_transparent_png_with_color,
+        detect_region_object_center_from_luma, export_stamp_transparent_png_with_physical_size,
         format_rgb_hex, render_stamp_vector_viewport_bgra,
         render_stamp_vector_viewport_premul_bgra, RegionShape, StampRegion, StampTraceOptions,
         StampVectorOptions, SymmetryMode, DEFAULT_STAMP_COLORS,
     },
-    svg::{export_stamp_svg, export_stamp_svg_with_color},
+    svg::{export_stamp_svg, export_stamp_svg_with_physical_size},
     vector_output::VectorOutputInput,
 };
 use ffi::*;
@@ -983,7 +984,7 @@ impl AppState {
         };
         let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
         let fill_rgb = self.active_preview_color();
-        match export_stamp_svg_with_color(&input, fill_rgb)
+        match export_stamp_svg_with_physical_size(&input, fill_rgb, Some(src.page_size_pt))
             .map_err(|e| e.to_string())
             .and_then(|svg| {
                 std::fs::write(&out_path, svg).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
@@ -1029,7 +1030,7 @@ impl AppState {
         };
         let input = VectorOutputInput::new(geo, src.width as i64, src.height as i64);
         let fill_rgb = self.active_preview_color();
-        match export_stamp_pdf_with_color(&input, fill_rgb)
+        match export_stamp_pdf_with_physical_size(&input, fill_rgb, Some(src.page_size_pt))
             .map_err(|e| e.to_string())
             .and_then(|pdf| {
                 std::fs::write(&out_path, pdf).map_err(|e| format!("Ошибка записи {}: {e}", out_path.display()))
@@ -1068,8 +1069,9 @@ impl AppState {
             return;
         };
         let fill_rgb = self.active_preview_color();
+        let page_size_pt = Some(src.page_size_pt);
         let export_res = if let Some(geo) = &self.geometry {
-            export_stamp_transparent_png_with_color(src.width, src.height, None, Some(geo), 1.0, fill_rgb)
+            export_stamp_transparent_png_with_physical_size(src.width, src.height, None, Some(geo), 1.0, fill_rgb, page_size_pt)
         } else {
             openvector::stamp_trace::prepare_mask_from_luma_with_regions(
                 src.width,
@@ -1084,7 +1086,7 @@ impl AppState {
                     let v = if b { 0 } else { 255 };
                     bgra.extend_from_slice(&[v, v, v, 255]);
                 }
-                export_stamp_transparent_png_with_color(src.width, src.height, Some(&bgra), None, 1.0, fill_rgb)
+                export_stamp_transparent_png_with_physical_size(src.width, src.height, Some(&bgra), None, 1.0, fill_rgb, page_size_pt)
             })
         };
         match export_res.and_then(|png| {
@@ -2372,7 +2374,10 @@ impl AppState {
         // 7. Status Bar
         let fy = ch_footer_y(h);
         let info = if let Some(src) = &self.source {
-            format!("{}  ·  {} × {}  ·  {}", src.display_name, src.width, src.height, self.status)
+            let mm_factor = MM_PER_INCH / POINTS_PER_INCH;
+            let w_mm = format!("{:.1}", src.page_size_pt.0 * mm_factor).replace('.', ",");
+            let h_mm = format!("{:.1}", src.page_size_pt.1 * mm_factor).replace('.', ",");
+            format!("{}  ·  {} × {} пикс. ({w_mm} × {h_mm} мм)  ·  {}", src.display_name, src.width, src.height, self.status)
         } else {
             self.status.clone()
         };
@@ -2969,10 +2974,13 @@ impl AppState {
         } else {
             "Параметры макета".into()
         };
-        draw_text(mem_dc, self.fonts.bold, Rect::new(rx, y, pw - 74, 20), &panel_title, TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(mem_dc, self.fonts.bold, Rect::new(rx, y, pw - 106, 20), &panel_title, TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
         if let Some(src) = &self.source {
-            let dims = format!("{}×{}", src.width, src.height);
-            draw_text(mem_dc, self.fonts.mono, Rect::new(rx + pw - 72, y, 72, 20), &dims, MUTED, DT_RIGHT | DT_SINGLELINE);
+            let mm_factor = MM_PER_INCH / POINTS_PER_INCH;
+            let w_mm = format!("{:.1}", src.page_size_pt.0 * mm_factor).replace('.', ",");
+            let h_mm = format!("{:.1}", src.page_size_pt.1 * mm_factor).replace('.', ",");
+            let dims = format!("{w_mm}×{h_mm} мм");
+            draw_text(mem_dc, self.fonts.mono, Rect::new(rx + pw - 104, y, 104, 20), &dims, MUTED, DT_RIGHT | DT_SINGLELINE);
         }
         y += 22;
 
@@ -3322,6 +3330,7 @@ fn slider_bounds(key: SliderKey) -> (i32, i32) {
 fn reveal_in_explorer(path: &Path) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const ASFW_ANY: u32 = 0xFFFF_FFFF;
 
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut clean = abs.to_string_lossy().into_owned();
@@ -3332,43 +3341,70 @@ fn reveal_in_explorer(path: &Path) {
         return;
     };
     let dir_str = parent.to_string_lossy().into_owned();
+    unsafe {
+        AllowSetForegroundWindow(ASFW_ANY);
+    }
 
     std::thread::spawn(move || {
         let script = r#"
 $ProgressPreference = 'SilentlyContinue'
 $target = $env:SV_REVEAL_TARGET
-$dir = $env:SV_REVEAL_DIR.TrimEnd('\')
-$found = $false
+$dir = $env:SV_REVEAL_DIR.Replace('/', '\').TrimEnd('\')
+$name = [IO.Path]::GetFileName($target)
 try {
     $shell = New-Object -ComObject Shell.Application
     foreach ($w in $shell.Windows()) {
         try {
-            $p = $w.Document.Folder.Self.Path
-            if ($p -and ($p.TrimEnd('\') -ieq $dir)) {
-                $found = $true
-                break
+            $folder = $w.Document.Folder
+            $p = $folder.Self.Path
+            if ($p -and ($p.Replace('/', '\').TrimEnd('\') -ieq $dir)) {
+                try {
+                    $item = $folder.ParseName($name)
+                    if ($item) {
+                        $w.Document.SelectItem($item, 29)
+                    }
+                } catch {}
+                Write-Output ("HWND:" + [string]$w.HWND)
+                exit 0
             }
         } catch {}
     }
 } catch {}
-if (-not $found) {
-    Start-Process explorer.exe -ArgumentList ('/select,"' + $target + '"')
-}
 "#;
-        let launched = std::process::Command::new("powershell.exe")
+        let existing_hwnd: Option<HWND> = std::process::Command::new("powershell.exe")
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
             .env("SV_REVEAL_TARGET", &clean)
             .env("SV_REVEAL_DIR", &dir_str)
             .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .is_ok_and(|s| s.success());
-        if !launched {
-            let op = wide("open");
-            let exe = wide("explorer.exe");
-            let params = wide(&format!("/select,\"{clean}\""));
+            .output()
+            .ok()
+            .and_then(|out| {
+                let text = String::from_utf8_lossy(&out.stdout);
+                text.lines().find_map(|line| {
+                    line.trim()
+                        .strip_prefix("HWND:")
+                        .and_then(|s| s.trim().parse::<isize>().ok())
+                        .filter(|&h| h != 0)
+                        .map(|h| h as HWND)
+                })
+            });
+
+        if let Some(hwnd) = existing_hwnd {
             unsafe {
-                ShellExecuteW(0, op.as_ptr(), exe.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
             }
+            return;
+        }
+
+        let op = wide("open");
+        let exe = wide("explorer.exe");
+        let params = wide(&format!("/select,\"{clean}\""));
+        unsafe {
+            ShellExecuteW(0, op.as_ptr(), exe.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
         }
     });
 }

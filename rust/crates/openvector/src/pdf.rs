@@ -1,5 +1,7 @@
 //! PDF 1.4 output with single-byte header, CRLF offsets and alpha resources.
+use crate::decimal_format::stream_fixed_decimal;
 use crate::fitting::FitNode;
+use crate::pixel_input::format_physical_number;
 use crate::vector_file::TextOutput;
 use crate::vector_output::*;
 
@@ -26,6 +28,15 @@ pub fn export_stamp_pdf(input: &VectorOutputInput<'_>) -> Result<Vec<u8>, Vector
 
 /// Export a monochrome stamp as vector PDF paths with a custom RGB fill color (even-odd `f*`, transparent background).
 pub fn export_stamp_pdf_with_color(input: &VectorOutputInput<'_>, fill_rgb: [u8; 3]) -> Result<Vec<u8>, VectorOutputError> {
+    export_stamp_pdf_with_physical_size(input, fill_rgb, None)
+}
+
+/// Export a monochrome stamp as vector PDF paths scaled to exact physical page dimensions `(width_pt, height_pt)`.
+pub fn export_stamp_pdf_with_physical_size(
+    input: &VectorOutputInput<'_>,
+    fill_rgb: [u8; 3],
+    size_pt: Option<(f64, f64)>,
+) -> Result<Vec<u8>, VectorOutputError> {
     struct Collector(Vec<u8>);
     impl TextOutput for Collector {
         fn write(&mut self, text: &str, _: bool) -> Result<(), VectorOutputError> {
@@ -37,7 +48,7 @@ pub fn export_stamp_pdf_with_color(input: &VectorOutputInput<'_>, fill_rgb: [u8;
         }
     }
     let mut output = Collector(Vec::new());
-    serialize_stamp_pdf_with_color(input, fill_rgb, &mut output)?;
+    serialize_stamp_pdf_with_physical_size(input, fill_rgb, size_pt, &mut output)?;
     Ok(output.0)
 }
 
@@ -50,10 +61,20 @@ pub fn serialize_stamp_pdf_with_color(
     fill_rgb: [u8; 3],
     output: &mut dyn TextOutput,
 ) -> Result<(), VectorOutputError> {
+    serialize_stamp_pdf_with_physical_size(input, fill_rgb, None, output)
+}
+
+pub fn serialize_stamp_pdf_with_physical_size(
+    input: &VectorOutputInput<'_>,
+    fill_rgb: [u8; 3],
+    size_pt: Option<(f64, f64)>,
+    output: &mut dyn TextOutput,
+) -> Result<(), VectorOutputError> {
     let mut stamp_input = *input;
     stamp_input.layout = crate::export_options::Layout::Cutouts;
     stamp_input.thin_stroke = false;
     let options = read_vector_output(&stamp_input, "Stamp PDF")?;
+    let physical = size_pt.filter(|&(w, h)| w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0);
     let mut writer = PdfWriter {
         output,
         formatter: ScaledOutputFormatter::new(&options),
@@ -76,7 +97,10 @@ pub fn serialize_stamp_pdf_with_color(
         let g = writer.formatter.component(fill_rgb[1]);
         let b = writer.formatter.component(fill_rgb[2]);
         writer.write(&format!("{r} {g} {b} RG\n{r} {g} {b} rg\n"))?;
-        let mut stamp_writer = StampPdfWriter { writer: &mut writer };
+        let mut stamp_writer = StampPdfWriter {
+            writer: &mut writer,
+            physical_scale: physical.map(|(w_pt, h_pt)| (w_pt / options.width as f64, h_pt / options.height as f64, options.height as f64)),
+        };
         walk_vector_output(stamp_input.geometry, &options, &mut stamp_writer)?;
     }
     let content_length = writer.position - content_start + 1;
@@ -84,9 +108,12 @@ pub fn serialize_stamp_pdf_with_color(
     writer.object(6)?;
     writer.write(&format!("{content_length}\nendobj\n"))?;
     writer.object(4)?;
+    let (mb_w, mb_h) = match physical {
+        Some((w_pt, h_pt)) => (format_physical_number(w_pt, 4), format_physical_number(h_pt, 4)),
+        None => (options.output_width.to_string(), options.output_height.to_string()),
+    };
     writer.write(&format!(
-        "<</Type/Page/MediaBox [0 0 {} {}]\n/Parent 3 0 R\n/Resources<</ProcSet[/PDF]>>\n/Contents 5 0 R\n>>\nendobj\n",
-        options.width, options.height
+        "<</Type/Page/MediaBox [0 0 {mb_w} {mb_h}]\n/Parent 3 0 R\n/Resources<</ProcSet[/PDF]>>\n/Contents 5 0 R\n>>\nendobj\n"
     ))?;
     writer.object(3)?;
     writer.write("<< /Type /Pages /Kids [\n4 0 R\n] /Count 1\n>>\nendobj\n")?;
@@ -104,6 +131,19 @@ pub fn serialize_stamp_pdf_with_color(
 
 struct StampPdfWriter<'a, 'b> {
     writer: &'a mut PdfWriter<'b>,
+    physical_scale: Option<(f64, f64, f64)>,
+}
+
+impl StampPdfWriter<'_, '_> {
+    fn format_point(&mut self, x: f64, y: f64) -> String {
+        if let Some((sx, sy, src_h)) = self.physical_scale {
+            let px = x * sx;
+            let py = (src_h - y) * sy;
+            format!("{} {}", stream_fixed_decimal(px, 3), stream_fixed_decimal(py, 3))
+        } else {
+            self.writer.formatter.point(x, y)
+        }
+    }
 }
 
 impl VectorWriter for StampPdfWriter<'_, '_> {
@@ -122,10 +162,10 @@ impl VectorWriter for StampPdfWriter<'_, '_> {
             self.writer.write("h\n")?;
         }
         if kind != 0 {
-            let point = self.writer.formatter.point(start.x, start.y);
+            let point = self.format_point(start.x, start.y);
             self.writer.write(&format!("{point} m\n"))?;
         }
-        let point = self.writer.formatter.point(end.x, end.y);
+        let point = self.format_point(end.x, end.y);
         self.writer.write(&format!("{point} l\n"))
     }
     fn cubic(&mut self, curve: &[f64; 8], kind: u8, _: bool) -> Result<(), Self::Error> {
@@ -133,11 +173,11 @@ impl VectorWriter for StampPdfWriter<'_, '_> {
             self.writer.write("h\n")?;
         }
         if kind != 0 {
-            let point = self.writer.formatter.point(curve[0], curve[1]);
+            let point = self.format_point(curve[0], curve[1]);
             self.writer.write(&format!("{point} m\n"))?;
         }
         for index in [2, 4, 6] {
-            let point = self.writer.formatter.point(curve[index], curve[index + 1]);
+            let point = self.format_point(curve[index], curve[index + 1]);
             self.writer.write(&format!("{point} "))?;
         }
         self.writer.write("c\n")
@@ -231,5 +271,28 @@ mod tests {
         assert!(text.contains("f*"));
         assert!(!text.contains("1 1 1 rg"), "stamp PDF must keep holes transparent without white fill");
         assert!(text.contains("%%EOF"));
+    }
+
+    #[test]
+    fn export_stamp_pdf_physical_size_scales_mediabox_and_coordinates() {
+        let w = 120usize;
+        let h = 120usize;
+        let mut mask = vec![false; w * h];
+        for y in 20..100 {
+            for x in 20..100 {
+                mask[y * w + x] = true;
+            }
+        }
+        let geometry = trace_binary_potrace(w, h, &mask, PotraceConfig::default()).unwrap();
+        let w_43mm_pt = 43.0 * 72.0 / 25.4; // ~121.8898 pt
+        let bytes = export_stamp_pdf_with_physical_size(
+            &VectorOutputInput::new(&geometry, 1463, 1463),
+            [0, 0, 0],
+            Some((w_43mm_pt, w_43mm_pt)),
+        )
+        .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("/MediaBox [0 0 121.8898 121.8898]"), "expected 43mm MediaBox in pt, got: {text}");
+        assert!(!text.contains("/MediaBox [0 0 1463 1463]"));
     }
 }

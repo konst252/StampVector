@@ -62,6 +62,24 @@ pub fn inspect_pdf(bytes: &[u8]) -> Result<PdfInfo, String> {
     }
 }
 
+/// Resolve physical page size `(width_pt, height_pt)` for a rasterized PDF page.
+pub fn resolve_pdf_page_size_pt(
+    bytes: &[u8],
+    page_index: usize,
+    fallback_px: (usize, usize),
+    dpi: u32,
+) -> (f64, f64) {
+    if let Ok(info) = inspect_pdf(bytes) {
+        if let Some(&(w_pt, h_pt)) = info.page_sizes_pt.get(page_index) {
+            if w_pt.is_finite() && h_pt.is_finite() && w_pt > 0.0 && h_pt > 0.0 {
+                return (w_pt, h_pt);
+            }
+        }
+    }
+    let dpi_f = dpi.clamp(72, 1200) as f64;
+    crate::pixel_input::physical_size_pt_from_pixels(fallback_px.0, fallback_px.1, dpi_f, dpi_f)
+}
+
 /// Rasterize a single PDF page (0-based `page_index`) at `dpi` (clamped 72..=1200).
 pub fn rasterize_pdf_page(bytes: &[u8], page_index: usize, dpi: u32) -> Result<DecodedImage, String> {
     if !is_pdf(bytes) {

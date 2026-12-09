@@ -1,5 +1,5 @@
 use crate::{Arguments,Result,read_bytes,read_json,print_json,recent_index};
-use openvector::{palette::CoreSession,image_document::{ImageDocument,TaskResult,AutomaticSelection,DocumentSnapshot},profile_palette::PaletteRuntime,saved_profiles::{SavedAdvancedProfiles,RecentBasicProfiles},settings_profile::{SettingsProfile,default_batch_profile,default_selected_profile,batch_profile_controls,apply_advanced_profile,apply_basic_profile,run_advanced_profile,run_basic_profile},batch_queue::{BatchQueue,OverwriteDecision},batch_runner::{BatchRunner,read_batch_configuration},bitmap_export::{BitmapExportInput,BitmapExportOptions,BitmapExportError,BitmapFormat},pdf_input::{is_pdf,rasterize_pdf_page},pdf_vector::import_pdf_vector_page,stamp_trace::{StampRegion,StampTraceOptions,StampVectorOptions,export_stamp_transparent_png_with_color,parse_hex_rgb,trace_stamp_with_regions},svg::export_stamp_svg_with_color,vector_output::VectorOutputInput};
+use openvector::{palette::CoreSession,image_document::{ImageDocument,TaskResult,AutomaticSelection,DocumentSnapshot},profile_palette::PaletteRuntime,saved_profiles::{SavedAdvancedProfiles,RecentBasicProfiles},settings_profile::{SettingsProfile,default_batch_profile,default_selected_profile,batch_profile_controls,apply_advanced_profile,apply_basic_profile,run_advanced_profile,run_basic_profile},batch_queue::{BatchQueue,OverwriteDecision},batch_runner::{BatchRunner,read_batch_configuration},bitmap_export::{BitmapExportInput,BitmapExportOptions,BitmapExportError,BitmapFormat},pdf_input::{is_pdf,rasterize_pdf_page,resolve_pdf_page_size_pt},pdf_vector::import_pdf_vector_page,pixel_input::resolve_image_physical_size_pt,stamp_trace::{StampRegion,StampTraceOptions,StampVectorOptions,export_stamp_transparent_png_with_physical_size,parse_hex_rgb,trace_stamp_with_regions},svg::export_stamp_svg_with_physical_size,vector_output::VectorOutputInput};
 use serde_json::{json,Value};
 use std::{path::{Path,PathBuf,Component},io::{Write,IsTerminal},fs::OpenOptions,sync::atomic::Ordering};
 struct ProfileChoice{list:SavedAdvancedProfiles,filename:String,profile:SettingsProfile}
@@ -177,19 +177,25 @@ pub fn vectorize(args:&[String])->Result<()>{
             parse_hex_rgb(hex).ok_or_else(||format!("Invalid --stamp-color HEX value: {hex} (expected #RRGGBB)."))?
         }else{[0,0,0]};
         let source_name=if input=="-"{args.get("filename").unwrap()}else{input};
-        let (binary,geometry)=if is_pdf(&encoded)&&args.flag("pdf-vector")&&regions.is_empty(){
+        let (binary,geometry,page_size_pt)=if is_pdf(&encoded)&&args.flag("pdf-vector")&&regions.is_empty(){
             let imported=import_pdf_vector_page(&encoded,pdf_page)?;
-            (imported.binary,imported.geometry)
+            (imported.binary,imported.geometry,(imported.page_width_pt,imported.page_height_pt))
         }else{
             let (decoded,_)=source_decoded(source_name,&encoded,pdf_page,pdf_dpi)?;
-            trace_stamp_with_regions(decoded.width,decoded.height,&decoded.bgra,stamp_options,vector_options,&regions,None)?
+            let sz_pt=if is_pdf(&encoded){
+                resolve_pdf_page_size_pt(&encoded,pdf_page,(decoded.width,decoded.height),pdf_dpi)
+            }else{
+                resolve_image_physical_size_pt(&encoded,decoded.width,decoded.height)
+            };
+            let (bin,geo)=trace_stamp_with_regions(decoded.width,decoded.height,&decoded.bgra,stamp_options,vector_options,&regions,None)?;
+            (bin,geo,sz_pt)
         };
         let bytes=if format=="png"{
-            export_stamp_transparent_png_with_color(binary.width,binary.height,Some(&binary.bgra),Some(&geometry),scale,fill_rgb)?
+            export_stamp_transparent_png_with_physical_size(binary.width,binary.height,Some(&binary.bgra),Some(&geometry),scale,fill_rgb,Some(page_size_pt))?
         }else if format=="pdf"{
-            openvector::pdf::export_stamp_pdf_with_color(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64),fill_rgb).map_err(|e|e.to_string())?
+            openvector::pdf::export_stamp_pdf_with_physical_size(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64),fill_rgb,Some(page_size_pt)).map_err(|e|e.to_string())?
         }else{
-            export_stamp_svg_with_color(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64),fill_rgb).map_err(|e|e.to_string())?.into_bytes()
+            export_stamp_svg_with_physical_size(&VectorOutputInput::new(&geometry,binary.width as i64,binary.height as i64),fill_rgb,Some(page_size_pt)).map_err(|e|e.to_string())?.into_bytes()
         };
         if let Some(output)=output{let mut options=OpenOptions::new();options.write(true);if args.flag("force"){options.create(true).truncate(true);}else{options.create_new(true);}options.open(output).and_then(|mut f|f.write_all(&bytes)).map_err(|e|e.to_string())?;}else{std::io::stdout().write_all(&bytes).map_err(|e|e.to_string())?;}
         return Ok(());

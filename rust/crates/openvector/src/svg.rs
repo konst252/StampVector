@@ -32,6 +32,16 @@ pub fn export_stamp_svg_with_color(input: &VectorOutputInput<'_>, fill_rgb: [u8;
     collect_text(|output| serialize_stamp_svg_with_color(input, fill_rgb, output))
 }
 
+/// Export a monochrome stamp as one compound SVG path with explicit physical `width`/`height` in millimeters (`mm`)
+/// derived from `(width_pt, height_pt)`, keeping the pixel-space `viewBox` for lossless path coordinates.
+pub fn export_stamp_svg_with_physical_size(
+    input: &VectorOutputInput<'_>,
+    fill_rgb: [u8; 3],
+    size_pt: Option<(f64, f64)>,
+) -> Result<String, VectorOutputError> {
+    collect_text(|output| serialize_stamp_svg_with_physical_size(input, fill_rgb, size_pt, output))
+}
+
 pub fn serialize_stamp_svg(input: &VectorOutputInput<'_>, output: &mut dyn TextOutput) -> Result<(), VectorOutputError> {
     serialize_stamp_svg_with_color(input, [0, 0, 0], output)
 }
@@ -41,13 +51,32 @@ pub fn serialize_stamp_svg_with_color(
     fill_rgb: [u8; 3],
     output: &mut dyn TextOutput,
 ) -> Result<(), VectorOutputError> {
+    serialize_stamp_svg_with_physical_size(input, fill_rgb, None, output)
+}
+
+pub fn serialize_stamp_svg_with_physical_size(
+    input: &VectorOutputInput<'_>,
+    fill_rgb: [u8; 3],
+    size_pt: Option<(f64, f64)>,
+    output: &mut dyn TextOutput,
+) -> Result<(), VectorOutputError> {
     let mut stamp_input = *input;
     stamp_input.layout = crate::export_options::Layout::Cutouts;
     stamp_input.thin_stroke = false;
     let options = read_vector_output(&stamp_input, "Stamp SVG")?;
     output.write("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n", true)?;
-    output.write(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{}pt\" height=\"{}pt\" viewBox=\"0 0 {} {}\">\n",
-        options.output_width, options.output_height, options.width, options.height), false)?;
+    let (w_attr, h_attr) = match size_pt {
+        Some((w_pt, h_pt)) if w_pt.is_finite() && h_pt.is_finite() && w_pt > 0.0 && h_pt > 0.0 => {
+            let mm_factor = crate::pixel_input::MM_PER_INCH / crate::pixel_input::POINTS_PER_INCH;
+            (
+                format!("{}mm", crate::pixel_input::format_physical_number(w_pt * mm_factor, 3)),
+                format!("{}mm", crate::pixel_input::format_physical_number(h_pt * mm_factor, 3)),
+            )
+        }
+        _ => (format!("{}pt", options.output_width), format!("{}pt", options.output_height)),
+    };
+    output.write(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_attr}\" height=\"{h_attr}\" viewBox=\"0 0 {} {}\">\n",
+        options.width, options.height), false)?;
     let has_ink = stamp_input.geometry.regions.iter().any(|r| r.bgra[3] > 10 && r.bgra[0] < 128 && r.bgra[1] < 128 && r.bgra[2] < 128);
     if has_ink {
         let mut writer = StampSvgWriter { output, coordinates: HashMap::new(), started: false };
@@ -255,5 +284,34 @@ mod tests {
         assert_eq!(render(&geometry, &[2]).matches("<path ").count(), 2);
         geometry.regions[2].bgra[3] = 128;
         assert_eq!(render(&geometry, &[]).matches("<path ").count(), 3);
+    }
+
+    #[test]
+    fn stamp_svg_physical_size_writes_mm_keeping_pixel_viewbox() {
+        let mut geometry = FittedGeometry {
+            cubic_storage_slots: 0,
+            cubics: vec![],
+            nodes: vec![],
+            regions: vec![],
+        };
+        geometry.nodes.extend([(100.0, 100.0), (1300.0, 100.0), (1300.0, 1300.0), (100.0, 1300.0)].map(|(x, y)| FitNode { x, y, kind: 0, cubic: -1 }));
+        geometry.regions.push(FitRegion {
+            bgra: [0, 0, 0, 255],
+            pixel_count: 100,
+            color_index: 0,
+            parent: -1,
+            contour: (0..4).collect(),
+            boundary: vec![],
+            edges: (0..4)
+                .map(|index| {
+                    let next = (index + 1) % 4;
+                    [index as i64, 0, -1, index as i64, next as i64, index as i64, next as i64]
+                })
+                .collect(),
+        });
+        let input = VectorOutputInput::new(&geometry, 1463, 1463);
+        let w_43mm_pt = 43.0 * 72.0 / 25.4;
+        let svg = export_stamp_svg_with_physical_size(&input, [0, 0, 0], Some((w_43mm_pt, w_43mm_pt))).unwrap();
+        assert!(svg.contains("width=\"43mm\" height=\"43mm\" viewBox=\"0 0 1463 1463\""), "got svg header: {svg}");
     }
 }

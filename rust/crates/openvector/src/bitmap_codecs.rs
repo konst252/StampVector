@@ -172,6 +172,33 @@ fn compress_png(filtered: &[u8]) -> Result<Vec<u8>, BitmapError> {
 
 /// PNG preserves the renderer's RGB/RGBA storage choice, even for opaque RGBA.
 pub fn encode_png(width: i64, height: i64, bgra: &[u8], has_alpha: bool) -> Result<Vec<u8>, BitmapError> {
+    encode_png_with_ppu(width, height, bgra, has_alpha, 3780, 3780)
+}
+
+/// Encode PNG with explicit `pHYs` DPI metadata so viewers open the raster at exact physical size.
+pub fn encode_png_with_dpi(
+    width: i64,
+    height: i64,
+    bgra: &[u8],
+    has_alpha: bool,
+    dpi_x: f64,
+    dpi_y: f64,
+) -> Result<Vec<u8>, BitmapError> {
+    let dpi_to_ppm = |dpi: f64| -> u32 {
+        let d = if dpi.is_finite() && dpi > 0.0 { dpi } else { 96.0 };
+        (d / 0.0254).round().clamp(1.0, u32::MAX as f64) as u32
+    };
+    encode_png_with_ppu(width, height, bgra, has_alpha, dpi_to_ppm(dpi_x), dpi_to_ppm(dpi_y))
+}
+
+fn encode_png_with_ppu(
+    width: i64,
+    height: i64,
+    bgra: &[u8],
+    has_alpha: bool,
+    ppux: u32,
+    ppuy: u32,
+) -> Result<Vec<u8>, BitmapError> {
     read_bitmap_pixels(width, height, bgra)?;
     let (width, height) = (width as usize, height as usize);
     let channels = if has_alpha { 4 } else { 3 };
@@ -228,8 +255,8 @@ pub fn encode_png(width: i64, height: i64, bgra: &[u8], has_alpha: bool) -> Resu
     header[8] = 8;
     header[9] = if has_alpha { 6 } else { 2 };
     let mut resolution = [0u8; 9];
-    resolution[0..4].copy_from_slice(&3780u32.to_be_bytes());
-    resolution[4..8].copy_from_slice(&3780u32.to_be_bytes());
+    resolution[0..4].copy_from_slice(&ppux.to_be_bytes());
+    resolution[4..8].copy_from_slice(&ppuy.to_be_bytes());
     resolution[8] = 1;
     let mut output = Vec::with_capacity(compressed.len() + compressed.len() / 8192 * 12 + 80);
     output.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);

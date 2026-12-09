@@ -11,8 +11,9 @@ use std::{
 use openvector::{
     contour_fitting::FittedGeometry,
     image_input::decode_image,
-    pdf_input::{inspect_pdf, is_pdf, rasterize_pdf_page, PdfInfo},
+    pdf_input::{inspect_pdf, is_pdf, rasterize_pdf_page, resolve_pdf_page_size_pt, PdfInfo},
     pdf_vector::import_pdf_vector_page,
+    pixel_input::{physical_size_pt_from_pixels, resolve_image_physical_size_pt, DEFAULT_RASTER_DPI},
     stamp_trace::{
         luminance_composited_on_white, prepare_mask_from_luma_with_regions,
         render_stamp_vector_bgra, trace_luma_with_regions, StampRegion, StampTraceOptions,
@@ -32,6 +33,8 @@ pub struct LoadedImage {
     pub display_name: String,
     pub width: usize,
     pub height: usize,
+    /// Physical output dimensions in PDF points (`1 pt = 1/72 in`).
+    pub page_size_pt: (f64, f64),
     pub display_w: usize,
     pub display_h: usize,
     pub display_bgra: Arc<Vec<u8>>,
@@ -329,7 +332,14 @@ fn downsample_luma(src: &[u8], sw: usize, sh: usize, max_dim: usize) -> (usize, 
     (dw, dh, out)
 }
 
-fn build_loaded_image(path: PathBuf, display_name: String, width: usize, height: usize, raw_bgra: &[u8]) -> LoadedImage {
+fn build_loaded_image(
+    path: PathBuf,
+    display_name: String,
+    width: usize,
+    height: usize,
+    page_size_pt: (f64, f64),
+    raw_bgra: &[u8],
+) -> LoadedImage {
     let white_bgra = flatten_on_white(raw_bgra);
     let full_luma = Arc::new(luminance_composited_on_white(raw_bgra));
     let (display_w, display_h, display_vec) = downsample_bgra(&white_bgra, width, height, MAX_DISPLAY_DIM);
@@ -344,6 +354,7 @@ fn build_loaded_image(path: PathBuf, display_name: String, width: usize, height:
         display_name,
         width,
         height,
+        page_size_pt,
         display_w,
         display_h,
         display_bgra: Arc::new(display_vec),
@@ -571,7 +582,13 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "document.pdf".into());
                     let title = format!("{base} (стр. {page_1based})");
-                    let loaded = build_loaded_image(path, title, decoded.width, decoded.height, &decoded.bgra);
+                    let page_size_pt = resolve_pdf_page_size_pt(
+                        &bytes,
+                        page_1based.saturating_sub(1),
+                        (decoded.width, decoded.height),
+                        dpi,
+                    );
+                    let loaded = build_loaded_image(path, title, decoded.width, decoded.height, page_size_pt, &decoded.bgra);
                     emit_loaded_and_trace(
                         hwnd,
                         &shared,
@@ -598,6 +615,7 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                             title,
                             imported.width,
                             imported.height,
+                            (imported.page_width_pt, imported.page_height_pt),
                             &imported.binary.bgra,
                         );
                         source = Some(loaded.clone());
@@ -686,7 +704,8 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                 );
             }
             WorkerCommand::LoadRawBgra { title, width, height, bgra, options, vector_options } => {
-                let loaded = build_loaded_image(PathBuf::from(&title), title, width, height, &bgra);
+                let page_size_pt = physical_size_pt_from_pixels(width, height, DEFAULT_RASTER_DPI, DEFAULT_RASTER_DPI);
+                let loaded = build_loaded_image(PathBuf::from(&title), title, width, height, page_size_pt, &bgra);
                 emit_loaded_and_trace(
                     hwnd,
                     &shared,
@@ -880,7 +899,8 @@ fn handle_decoded_bytes(
 ) {
     match decode_image(bytes) {
         Ok(decoded) => {
-            let loaded = build_loaded_image(path, display_name, decoded.width, decoded.height, &decoded.bgra);
+            let page_size_pt = resolve_image_physical_size_pt(bytes, decoded.width, decoded.height);
+            let loaded = build_loaded_image(path, display_name, decoded.width, decoded.height, page_size_pt, &decoded.bgra);
             emit_loaded_and_trace(
                 hwnd,
                 shared,

@@ -6,7 +6,7 @@
 //! fast O(W*H) circular thickness dilation/erosion, binary contour smoothing,
 //! per-region overrides, and merging traced geometries without losing letter holes.
 
-use crate::bitmap_codecs::encode_png;
+use crate::bitmap_codecs::encode_png_with_dpi;
 use crate::bitmap_raster::{rasterize_paths, FillRule, PathCommand, RasterInput, RasterPath};
 use crate::contour_fitting::{Cubic, FitRegion, FittedGeometry};
 use crate::export_options::Layout;
@@ -1662,9 +1662,33 @@ pub fn export_stamp_transparent_png_with_color(
     scale: f64,
     fill_rgb: [u8; 3],
 ) -> Result<Vec<u8>, String> {
+    export_stamp_transparent_png_with_physical_size(width, height, binary_bgra, geometry, scale, fill_rgb, None)
+}
+
+/// Export the stamp layout as a PNG with transparent background, custom RGB fill, and embedded `pHYs` DPI
+/// derived from `size_pt = Some((width_pt, height_pt))` so physical dimensions match the source document.
+pub fn export_stamp_transparent_png_with_physical_size(
+    width: usize,
+    height: usize,
+    binary_bgra: Option<&[u8]>,
+    geometry: Option<&FittedGeometry>,
+    scale: f64,
+    fill_rgb: [u8; 3],
+    size_pt: Option<(f64, f64)>,
+) -> Result<Vec<u8>, String> {
+    let encode_with_phys = |out_w: usize, out_h: usize, out_bgra: &[u8]| -> Result<Vec<u8>, String> {
+        let (dpi_x, dpi_y) = match size_pt {
+            Some((w_pt, h_pt)) if w_pt.is_finite() && h_pt.is_finite() && w_pt > 0.0 && h_pt > 0.0 => (
+                (out_w.max(1) as f64) * 72.0 / w_pt,
+                (out_h.max(1) as f64) * 72.0 / h_pt,
+            ),
+            _ => (96.0, 96.0),
+        };
+        encode_png_with_dpi(out_w as i64, out_h as i64, out_bgra, true, dpi_x, dpi_y).map_err(|e| e.to_string())
+    };
     if let Some(geometry) = geometry {
         let (out_w, out_h, bgra) = render_stamp_vector_bgra_with_color(width, height, geometry, scale, true, fill_rgb)?;
-        return encode_png(out_w as i64, out_h as i64, &bgra, true).map_err(|e| e.to_string());
+        return encode_with_phys(out_w, out_h, &bgra);
     }
     let bgra = binary_bgra.ok_or("Сначала загрузите или обработайте изображение штампа.")?;
     if width == 0 || height == 0 || bgra.len() != width * height * 4 {
@@ -1678,7 +1702,7 @@ pub fn export_stamp_transparent_png_with_color(
             transparent.extend_from_slice(&[0, 0, 0, 0]);
         }
     }
-    encode_png(width as i64, height as i64, &transparent, true).map_err(|e| e.to_string())
+    encode_with_phys(width, height, &transparent)
 }
 
 struct StampRasterCollector {
@@ -3071,5 +3095,19 @@ mod tests {
         assert!(pdf_txt.contains(" rg\r\n") && !pdf_txt.contains("0 0 0 rg"));
         let png = export_stamp_transparent_png_with_color(w, h, None, Some(&geometry), 1.0, color).unwrap();
         assert!(png.starts_with(b"\x89PNG"));
+
+        let w_43mm_pt = 43.0 * 72.0 / 25.4;
+        let scaled_png = export_stamp_transparent_png_with_physical_size(
+            1016,
+            1016,
+            Some(&vec![0u8; 1016 * 1016 * 4]),
+            None,
+            1.0,
+            color,
+            Some((w_43mm_pt, w_43mm_pt)),
+        )
+        .unwrap();
+        let (dx, dy) = crate::pixel_input::extract_image_dpi(&scaled_png).expect("PNG pHYs should encode physical DPI");
+        assert!((dx - 600.15).abs() < 1.0 && (dy - 600.15).abs() < 1.0, "got DPI {dx}x{dy}");
     }
 }

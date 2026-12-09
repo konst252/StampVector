@@ -353,6 +353,8 @@ unsafe extern "system" {
     pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
     pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn BringWindowToTop(hWnd: HWND) -> BOOL;
+    pub fn AllowSetForegroundWindow(dwProcessId: u32) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
 }
 
