@@ -697,17 +697,15 @@ fn trace_mask_with_regions(
         threshold: base.threshold,
     });
 
-    let custom_regions: Vec<(usize, &StampRegion)> = regions
+    // Regions with ONLY raster adjustments (threshold, contrast, denoise, sharpness, thickness,
+    // uniform stroke, invert, symmetry) already blend seamlessly into `composite_mask`.
+    // Splitting Potrace is restricted to regions with vector-stage modifications so we avoid cut seams.
+    let vec_regions: Vec<(usize, &StampRegion)> = regions
         .iter()
         .enumerate()
         .filter(|(_, r)| {
             let rx1 = r.x.saturating_add(r.width).min(width);
             let ry1 = r.y.saturating_add(r.height).min(height);
-            let region_vec_snap = r.subpixel_snap.unwrap_or(base_vector.subpixel_snap);
-            let region_snap = can_subpixel_snap(
-                r.options,
-                StampVectorOptions { subpixel_snap: region_vec_snap, ..base_vector },
-            );
             rx1 > r.x.min(width)
                 && ry1 > r.y.min(height)
                 && (r.alphamax.is_some()
@@ -718,29 +716,111 @@ fn trace_mask_with_regions(
                     || r.curve_complexity.is_some()
                     || r.detect_corners.is_some()
                     || r.straighten_hv
-                    || r.rotation_deg.abs() > 1e-4
-                    || r.options.threshold != base.threshold
-                    || r.options.contrast != base.contrast
-                    || r.options.denoise != base.denoise
-                    || r.options.sharpness != base.sharpness
-                    || r.options.uniform_stroke_width != 0
-                    || region_snap != base_snap)
+                    || r.rotation_deg.abs() > 1e-4)
         })
         .collect();
 
-    if custom_regions.is_empty() {
-        return trace_binary_potrace_guided(
-            width,
-            height,
-            composite_mask,
-            potrace_config_for(base_vector),
-            base_guide,
-        );
+    let mut base_geo = trace_binary_potrace_guided(
+        width,
+        height,
+        composite_mask,
+        potrace_config_for(base_vector),
+        base_guide,
+    )?;
+
+    if vec_regions.is_empty() {
+        return Ok(base_geo);
+    }
+
+    let mut cut_fallback_regions: Vec<(usize, &StampRegion)> = Vec::new();
+    for &(reg_idx, r) in &vec_regions {
+        let matched = collect_interior_regions(&base_geo, r);
+        if matched.is_empty() {
+            cut_fallback_regions.push((reg_idx, r));
+            continue;
+        }
+        let has_fit_overrides = r.alphamax.is_some()
+            || r.opttolerance.is_some()
+            || r.smooth_max_step.is_some()
+            || r.subpixel_snap.is_some()
+            || r.smoothness.is_some()
+            || r.curve_complexity.is_some()
+            || r.detect_corners.is_some();
+        if has_fit_overrides && !r.straighten_hv {
+            let mut region_vec = StampVectorOptions {
+                alphamax: r.alphamax.unwrap_or(base_vector.alphamax),
+                smooth_max_step: r.smooth_max_step.unwrap_or(base_vector.smooth_max_step),
+                subpixel_snap: r.subpixel_snap.unwrap_or(base_vector.subpixel_snap),
+                opttolerance: r.opttolerance.unwrap_or(base_vector.opttolerance),
+                smoothness: r.smoothness.unwrap_or(base_vector.smoothness),
+                curve_complexity: r.curve_complexity.unwrap_or(base_vector.curve_complexity),
+                detect_corners: r.detect_corners.unwrap_or(base_vector.detect_corners),
+                smoothing_anti_alias: base_vector.smoothing_anti_alias,
+            };
+            let filtered_slice = region_filtered_lums.get(reg_idx).and_then(|v| v.as_deref());
+            refit_interior_regions_in_place(
+                &mut base_geo,
+                &matched,
+                width,
+                height,
+                composite_mask,
+                raw_source_lum,
+                r,
+                filtered_slice,
+                &mut region_vec,
+            );
+        }
+        if r.straighten_hv {
+            straighten_fitted_regions(&mut base_geo, Some(&matched));
+        }
+        if r.rotation_deg.abs() > 1e-4 {
+            rotate_fitted_regions(&mut base_geo, &matched, r.effective_pivot(), r.rotation_deg);
+        }
+    }
+
+    if cut_fallback_regions.is_empty() {
+        return Ok(base_geo);
+    }
+
+    // Rare fallback when ink bridges across the selection border (no closed contour strictly inside).
+    // Check whether the region actually has black/white transitions inside; solid ink with zero
+    // boundary crossings needs no split.
+    let mut active_fallbacks: Vec<(usize, &StampRegion)> = Vec::new();
+    for &(reg_idx, r) in &cut_fallback_regions {
+        let rx0 = r.x.min(width);
+        let ry0 = r.y.min(height);
+        let rx1 = r.x.saturating_add(r.width).min(width);
+        let ry1 = r.y.saturating_add(r.height).min(height);
+        let mut saw_ink = false;
+        let mut saw_bg = false;
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                if r.contains_pixel(x, y) {
+                    if composite_mask[y * width + x] {
+                        saw_ink = true;
+                    } else {
+                        saw_bg = true;
+                    }
+                    if saw_ink && saw_bg {
+                        break;
+                    }
+                }
+            }
+            if saw_ink && saw_bg {
+                break;
+            }
+        }
+        if saw_ink && saw_bg {
+            active_fallbacks.push((reg_idx, r));
+        }
+    }
+    if active_fallbacks.is_empty() {
+        return Ok(base_geo);
     }
 
     let mut owner: Vec<Option<usize>> = vec![None; width * height];
     let mut base_mask = composite_mask.to_vec();
-    for &(reg_idx, r) in &custom_regions {
+    for &(reg_idx, r) in &active_fallbacks {
         let rx0 = r.x.min(width);
         let ry0 = r.y.min(height);
         let rx1 = r.x.saturating_add(r.width).min(width);
@@ -758,18 +838,33 @@ fn trace_mask_with_regions(
 
     let mut parts: Vec<(FittedGeometry, f64, f64)> = Vec::new();
     if base_mask.iter().any(|&v| v) {
-        let base_geo = trace_binary_potrace_guided(
+        let mut split_base = trace_binary_potrace_guided(
             width,
             height,
             &base_mask,
             potrace_config_for(base_vector),
             base_guide,
         )?;
-        parts.push((base_geo, 0.0, 0.0));
+        // Preserve in-place edits made by non-fallback vec_regions on the remaining contours.
+        for &(_, r) in &vec_regions {
+            if active_fallbacks.iter().any(|&(_, fr)| std::ptr::eq(fr, r)) {
+                continue;
+            }
+            let matched = collect_interior_regions(&split_base, r);
+            if !matched.is_empty() {
+                if r.straighten_hv {
+                    straighten_fitted_regions(&mut split_base, Some(&matched));
+                }
+                if r.rotation_deg.abs() > 1e-4 {
+                    rotate_fitted_regions(&mut split_base, &matched, r.effective_pivot(), r.rotation_deg);
+                }
+            }
+        }
+        parts.push((split_base, 0.0, 0.0));
     }
 
     const PAD: usize = 2;
-    for &(reg_idx, r) in &custom_regions {
+    for &(reg_idx, r) in &active_fallbacks {
         let rx0 = r.x.min(width);
         let ry0 = r.y.min(height);
         let rx1 = r.x.saturating_add(r.width).min(width);
@@ -812,7 +907,6 @@ fn trace_mask_with_regions(
             smoothing_anti_alias: base_vector.smoothing_anti_alias,
         };
         if r.straighten_hv {
-            // Disregard all curve/corner rounding so contours trace as sharp polygons before 90-deg orthogonal snap.
             region_vec.alphamax = 0.0;
             region_vec.opttolerance = 0.0;
             region_vec.detect_corners = true;
@@ -844,15 +938,203 @@ fn trace_mask_with_regions(
     }
 
     if parts.is_empty() {
-        return trace_binary_potrace_guided(
-            width,
-            height,
-            composite_mask,
-            potrace_config_for(base_vector),
-            base_guide,
-        );
+        return Ok(base_geo);
     }
     merge_fitted_geometries(&parts)
+}
+
+fn collect_interior_regions(geometry: &FittedGeometry, r: &StampRegion) -> Vec<usize> {
+    let rx0 = r.x as f64 - 4.0;
+    let ry0 = r.y as f64 - 4.0;
+    let rx1 = (r.x + r.width) as f64 + 4.0;
+    let ry1 = (r.y + r.height) as f64 + 4.0;
+    let mut matched = Vec::new();
+    for (idx, reg) in geometry.regions.iter().enumerate() {
+        if reg.contour.is_empty() {
+            continue;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        let mut inside_cnt = 0usize;
+        for &nid in &reg.contour {
+            let Some(n) = geometry.nodes.get(nid) else { continue };
+            min_x = min_x.min(n.x);
+            min_y = min_y.min(n.y);
+            max_x = max_x.max(n.x);
+            max_y = max_y.max(n.y);
+            if r.contains_point(n.x, n.y) {
+                inside_cnt += 1;
+            }
+        }
+        if min_x < rx0 || max_x > rx1 || min_y < ry0 || max_y > ry1 {
+            continue;
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        if inside_cnt * 100 >= reg.contour.len() * 85 && r.contains_point(cx, cy) {
+            matched.push(idx);
+        }
+    }
+    matched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refit_interior_regions_in_place(
+    geometry: &mut FittedGeometry,
+    matched: &[usize],
+    width: usize,
+    height: usize,
+    composite_mask: &[bool],
+    raw_source_lum: &[u8],
+    r: &StampRegion,
+    filtered_slice: Option<&[u8]>,
+    region_vec: &mut StampVectorOptions,
+) {
+    let rx0 = r.x.min(width);
+    let ry0 = r.y.min(height);
+    let rw = r.width.min(width.saturating_sub(rx0));
+    let rh = r.height.min(height.saturating_sub(ry0));
+    for &idx in matched {
+        let Some(reg) = geometry.regions.get(idx).cloned() else { continue };
+        let is_hole = reg.bgra[0] >= 128;
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for &nid in &reg.contour {
+            if let Some(n) = geometry.nodes.get(nid) {
+                min_x = min_x.min(n.x);
+                min_y = min_y.min(n.y);
+                max_x = max_x.max(n.x);
+                max_y = max_y.max(n.y);
+            }
+        }
+        if !min_x.is_finite() {
+            continue;
+        }
+        const PAD: usize = 3;
+        let bx0 = (min_x.floor().max(0.0) as usize).saturating_sub(PAD);
+        let by0 = (min_y.floor().max(0.0) as usize).saturating_sub(PAD);
+        let bx1 = ((max_x.ceil().max(0.0) as usize) + PAD).min(width);
+        let by1 = ((max_y.ceil().max(0.0) as usize) + PAD).min(height);
+        let bw = bx1.saturating_sub(bx0);
+        let bh = by1.saturating_sub(by0);
+        if bw < 3 || bh < 3 {
+            continue;
+        }
+        let cw = bw + 4;
+        let ch = bh + 4;
+        let mut canvas = vec![false; cw * ch];
+        let mut crop_lum = vec![255u8; cw * ch];
+        let mut any_fg = false;
+        for row in 0..bh {
+            for col in 0..bw {
+                let sx = bx0 + col;
+                let sy = by0 + row;
+                let px = sx as f64 + 0.5;
+                let py = sy as f64 + 0.5;
+                // Restrict to pixels inside this contour's immediate bbox + polygon so neighboring cutouts don't leak.
+                if !r.contains_point(px, py) {
+                    continue;
+                }
+                let src_idx = sy * width + sx;
+                let fg = if is_hole { !composite_mask[src_idx] } else { composite_mask[src_idx] };
+                let dst_idx = (row + 2) * cw + (col + 2);
+                if fg {
+                    canvas[dst_idx] = true;
+                    any_fg = true;
+                }
+                let lum_val = if sx >= rx0 && sx < rx0 + rw && sy >= ry0 && sy < ry0 + rh {
+                    filtered_slice
+                        .map(|fl| fl[(sy - ry0) * rw + (sx - rx0)])
+                        .unwrap_or(raw_source_lum[src_idx])
+                } else {
+                    raw_source_lum[src_idx]
+                };
+                crop_lum[dst_idx] = if is_hole { 255 - lum_val } else { lum_val };
+            }
+        }
+        if !any_fg {
+            continue;
+        }
+        let mut eff_opts = r.options;
+        if is_hole {
+            eff_opts.threshold = 255 - eff_opts.threshold;
+        }
+        let guide = can_subpixel_snap(eff_opts, *region_vec).then_some(LumaEdgeGuide {
+            width: cw,
+            height: ch,
+            lum: &crop_lum,
+            threshold: eff_opts.threshold,
+        });
+        let Ok(sub_geo) = trace_binary_potrace_guided(cw, ch, &canvas, potrace_config_for(*region_vec), guide) else {
+            continue;
+        };
+        let target_cx = (min_x + max_x) * 0.5 - (bx0 as f64 - 2.0);
+        let target_cy = (min_y + max_y) * 0.5 - (by0 as f64 - 2.0);
+        let best_sub = sub_geo
+            .regions
+            .iter()
+            .filter(|sr| sr.parent == -1 && !sr.contour.is_empty())
+            .min_by(|a, b| {
+                let dist = |sr: &FitRegion| -> f64 {
+                    let (mut ax, mut ay) = (0.0, 0.0);
+                    for &nid in &sr.contour {
+                        ax += sub_geo.nodes[nid].x;
+                        ay += sub_geo.nodes[nid].y;
+                    }
+                    ax /= sr.contour.len() as f64;
+                    ay /= sr.contour.len() as f64;
+                    (ax - target_cx).hypot(ay - target_cy)
+                };
+                dist(a).partial_cmp(&dist(b)).unwrap_or(std::cmp::Ordering::Equal)
+            });
+        let Some(src_reg) = best_sub else { continue };
+        let dx = bx0 as f64 - 2.0;
+        let dy = by0 as f64 - 2.0;
+        let node_offset = geometry.nodes.len();
+        let cubic_offset = geometry.cubic_storage_slots;
+        let mut local_node_map = std::collections::HashMap::new();
+        let mut new_contour = Vec::with_capacity(src_reg.contour.len());
+        for &nid in &src_reg.contour {
+            let n = &sub_geo.nodes[nid];
+            let new_nid = geometry.nodes.len();
+            local_node_map.insert(nid, new_nid);
+            geometry.nodes.push(FitNode { x: n.x + dx, y: n.y + dy, kind: n.kind, cubic: -1 });
+            new_contour.push(new_nid);
+        }
+        let mut max_cubic_used = 0usize;
+        let mut added_cubic_indices = std::collections::HashSet::new();
+        let neighbor = reg.parent as i64;
+        let mut new_edges = Vec::with_capacity(src_reg.edges.len());
+        for edge in &src_reg.edges {
+            let n0 = *local_node_map.get(&(edge[3] as usize)).unwrap_or(&node_offset) as i64;
+            let n1 = *local_node_map.get(&(edge[4] as usize)).unwrap_or(&node_offset) as i64;
+            if edge[1] == 1 {
+                let old_cid = edge[0] as usize;
+                let new_cid = cubic_offset + old_cid;
+                max_cubic_used = max_cubic_used.max(old_cid + 1);
+                if added_cubic_indices.insert(old_cid) {
+                    if let Some(c) = sub_geo.cubics.iter().find(|c| c.index == old_cid) {
+                        let mut pts = c.points;
+                        for i in [0, 2, 4, 6] {
+                            pts[i] += dx;
+                            pts[i + 1] += dy;
+                        }
+                        geometry.cubics.push(Cubic { index: new_cid, points: pts });
+                    }
+                }
+                new_edges.push([new_cid as i64, 1, neighbor, n0, n1, edge[5], edge[6]]);
+            } else {
+                new_edges.push([edge[0], 0, neighbor, n0, n1, edge[5], edge[6]]);
+            }
+        }
+        geometry.cubic_storage_slots += max_cubic_used;
+        geometry.regions[idx].contour = new_contour;
+        geometry.regions[idx].edges = new_edges;
+    }
 }
 
 /// Preprocess and trace a full stamp image including any per-region overrides.
@@ -1114,6 +1396,25 @@ fn apply_symmetry_to_mask(
 
 /// Rotate all nodes and cubic control points in `geometry` around `center` by `angle_deg` clockwise (in image Y-down coordinates).
 pub fn rotate_fitted_geometry(geometry: &mut FittedGeometry, center: [f64; 2], angle_deg: f64) {
+    rotate_fitted_regions_internal(geometry, None, center, angle_deg);
+}
+
+/// Rotate only the specified `target_regions` around `center` without disturbing outer containers or neighbors.
+pub fn rotate_fitted_regions(
+    geometry: &mut FittedGeometry,
+    target_regions: &[usize],
+    center: [f64; 2],
+    angle_deg: f64,
+) {
+    rotate_fitted_regions_internal(geometry, Some(target_regions), center, angle_deg);
+}
+
+fn rotate_fitted_regions_internal(
+    geometry: &mut FittedGeometry,
+    target_regions: Option<&[usize]>,
+    center: [f64; 2],
+    angle_deg: f64,
+) {
     if angle_deg.abs() <= 1e-6 || geometry.nodes.is_empty() {
         return;
     }
@@ -1125,6 +1426,39 @@ pub fn rotate_fitted_geometry(geometry: &mut FittedGeometry, center: [f64; 2], a
         let dy = y - cy;
         (cx + dx * cos - dy * sin, cy + dx * sin + dy * cos)
     };
+    if let Some(targets) = target_regions {
+        let mut node_ids = std::collections::HashSet::new();
+        let mut cubic_ids = std::collections::HashSet::new();
+        for &ridx in targets {
+            if let Some(reg) = geometry.regions.get(ridx) {
+                for &nid in &reg.contour {
+                    node_ids.insert(nid);
+                }
+                for edge in &reg.edges {
+                    if edge[1] == 1 && edge[0] >= 0 {
+                        cubic_ids.insert(edge[0] as usize);
+                    }
+                }
+            }
+        }
+        for nid in node_ids {
+            if let Some(node) = geometry.nodes.get_mut(nid) {
+                let (nx, ny) = rot(node.x, node.y);
+                node.x = nx;
+                node.y = ny;
+            }
+        }
+        for cubic in &mut geometry.cubics {
+            if cubic_ids.contains(&cubic.index) {
+                for i in [0, 2, 4, 6] {
+                    let (nx, ny) = rot(cubic.points[i], cubic.points[i + 1]);
+                    cubic.points[i] = nx;
+                    cubic.points[i + 1] = ny;
+                }
+            }
+        }
+        return;
+    }
     for node in &mut geometry.nodes {
         let (nx, ny) = rot(node.x, node.y);
         node.x = nx;
@@ -1215,68 +1549,107 @@ fn simplify_closed_polygon(pts: &[[f64; 2]], eps: f64) -> Vec<[f64; 2]> {
     }
 }
 
-/// Straighten contours inside `geometry` relative to the object's own dominant orientation:
-/// removes curve roundings, aligns orthogonal stems/bars to 90° relative to the letter,
-/// and keeps slanted legs (like in A, M, K) as sharp intersecting straight segments forming true acute/obtuse corners.
+/// Straighten contours inside `geometry` relative to each object's own dominant orientation:
+/// scales thresholds cleanly up to 4K/8K layouts, removes curve roundings, collapses beveled
+/// corner arcs into single sharp vertices, and snaps orthogonal stems/bars to 90° relative to the object.
 pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
+    straighten_fitted_regions(geometry, None);
+}
+
+/// Straighten only `target_regions` (`None` = all regions) in place, preserving untouched containers and cubics.
+pub fn straighten_fitted_regions(geometry: &mut FittedGeometry, target_regions: Option<&[usize]>) {
     if geometry.nodes.len() < 3 || geometry.regions.is_empty() {
         return;
     }
 
-    // 1. Estimate dominant local orientation modulo 90° from polygon edges (1° bins).
-    let mut bins = [0.0f64; 90];
-    let mut cx = 0.0f64;
-    let mut cy = 0.0f64;
-    for node in &geometry.nodes {
-        cx += node.x;
-        cy += node.y;
+    let indices: Vec<usize> = match target_regions {
+        Some(list) => list.iter().copied().filter(|&i| i < geometry.regions.len()).collect(),
+        None => (0..geometry.regions.len()).collect(),
+    };
+    if indices.is_empty() {
+        return;
     }
-    cx /= geometry.nodes.len() as f64;
-    cy /= geometry.nodes.len() as f64;
+    let target_set: std::collections::HashSet<usize> = indices.iter().copied().collect();
 
-    for region in &geometry.regions {
-        for edge in &region.edges {
-            let (Some(n0), Some(n1)) = (geometry.nodes.get(edge[3] as usize), geometry.nodes.get(edge[4] as usize)) else {
-                continue;
-            };
-            let dx = n1.x - n0.x;
-            let dy = n1.y - n0.y;
+    let eval_cubic = |p: &[f64; 8], t: f64| -> [f64; 2] {
+        let u = 1.0 - t;
+        let u2 = u * u;
+        let t2 = t * t;
+        let a = u2 * u;
+        let b = 3.0 * u2 * t;
+        let c = 3.0 * u * t2;
+        let d = t2 * t;
+        [
+            a * p[0] + b * p[2] + c * p[4] + d * p[6],
+            a * p[1] + b * p[3] + c * p[5] + d * p[7],
+        ]
+    };
+
+    let sample_polyline = |reg: &FitRegion, nodes: &[FitNode], cubics: &[Cubic]| -> Vec<[f64; 2]> {
+        let mut pts = Vec::with_capacity(reg.edges.len() * 2);
+        for edge in &reg.edges {
+            let Some(n0) = nodes.get(edge[3] as usize) else { continue };
+            pts.push([n0.x, n0.y]);
+            if edge[1] == 1 && edge[0] >= 0 {
+                if let Some(cubic) = cubics.get(edge[0] as usize) {
+                    for &t in &[0.25, 0.5, 0.75] {
+                        pts.push(eval_cubic(&cubic.points, t));
+                    }
+                }
+            }
+        }
+        pts
+    };
+
+    let estimate_dom_deg = |pts: &[[f64; 2]], min_hist_len: f64| -> Option<(f64, f64)> {
+        let mut bins = [0.0f64; 90];
+        let mut total_w = 0.0f64;
+        let n = pts.len();
+        if n < 2 {
+            return None;
+        }
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
             let len = (dx * dx + dy * dy).sqrt();
-            if len >= 2.0 {
+            if len >= min_hist_len {
                 let mut deg = dy.atan2(dx).to_degrees().rem_euclid(90.0);
                 if deg >= 90.0 {
                     deg -= 90.0;
                 }
                 let bin = (deg.floor() as usize).min(89);
                 bins[bin] += len;
+                total_w += len;
             }
         }
-    }
-    let mut best_bin = 0usize;
-    let mut best_score = -1.0f64;
-    for b in 0..90 {
-        let score = (0..=4)
-            .map(|o| {
-                let i = (b + 88 + o) % 90;
-                bins[i] * if o == 2 { 1.0 } else { 0.5 }
-            })
-            .sum::<f64>();
-        if score > best_score {
-            best_score = score;
-            best_bin = b;
+        if total_w <= 0.0 {
+            return None;
         }
-    }
-    let mut dom_num = 0.0f64;
-    let mut dom_den = 0.0f64;
-    for region in &geometry.regions {
-        for edge in &region.edges {
-            let (Some(n0), Some(n1)) = (geometry.nodes.get(edge[3] as usize), geometry.nodes.get(edge[4] as usize)) else {
-                continue;
-            };
-            let dx = n1.x - n0.x;
-            let dy = n1.y - n0.y;
+        let mut best_bin = 0usize;
+        let mut best_score = -1.0f64;
+        for b in 0..90 {
+            let score = (0..=4)
+                .map(|o| {
+                    let i = (b + 88 + o) % 90;
+                    bins[i] * if o == 2 { 1.0 } else { 0.5 }
+                })
+                .sum::<f64>();
+            if score > best_score {
+                best_score = score;
+                best_bin = b;
+            }
+        }
+        let mut dom_num = 0.0f64;
+        let mut dom_den = 0.0f64;
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
             let len = (dx * dx + dy * dy).sqrt();
-            if len >= 2.0 {
+            if len >= min_hist_len {
                 let deg = dy.atan2(dx).to_degrees().rem_euclid(90.0);
                 let mut diff = deg - best_bin as f64;
                 if diff > 45.0 {
@@ -1290,23 +1663,48 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
                 }
             }
         }
-    }
-    let dom_deg = if dom_den > 0.0 { dom_num / dom_den } else { 0.0 };
-    let rad_dom = dom_deg.to_radians();
-    let (sin_d, cos_d) = rad_dom.sin_cos();
-    let to_local = |x: f64, y: f64| -> [f64; 2] {
-        let dx = x - cx;
-        let dy = y - cy;
-        [dx * cos_d + dy * sin_d, -dx * sin_d + dy * cos_d]
-    };
-    let to_world = |u: f64, v: f64| -> [f64; 2] {
-        [cx + u * cos_d - v * sin_d, cy + u * sin_d + v * cos_d]
+        (dom_den > 0.0).then_some((dom_num / dom_den, dom_den / total_w))
     };
 
-    // 2. Rebuild each loop with sharp polygonal vertices and relative 90° H/V snap + sharp slanted intersections.
-    let old_nodes = std::mem::take(&mut geometry.nodes);
-    geometry.cubics.clear();
-    geometry.cubic_storage_slots = 0;
+    // Snapshot dense polylines & per-region dominant orientations BEFORE replacing nodes.
+    let mut raw_polys: Vec<(usize, Vec<[f64; 2]>, [f64; 2], f64, f64, f64)> = Vec::with_capacity(indices.len());
+    let mut parent_dom: std::collections::HashMap<usize, f64> = std::collections::HashMap::new();
+    for &idx in &indices {
+        let reg = &geometry.regions[idx];
+        if reg.contour.len() < 3 || reg.edges.is_empty() {
+            continue;
+        }
+        let poly = sample_polyline(reg, &geometry.nodes, &geometry.cubics);
+        if poly.len() < 3 {
+            continue;
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        let (mut cx, mut cy) = (0.0f64, 0.0f64);
+        for &[px, py] in &poly {
+            min_x = min_x.min(px);
+            min_y = min_y.min(py);
+            max_x = max_x.max(px);
+            max_y = max_y.max(py);
+            cx += px;
+            cy += py;
+        }
+        cx /= poly.len() as f64;
+        cy /= poly.len() as f64;
+        let obj_dim = (max_x - min_x).max(max_y - min_y).max(16.0);
+        let min_hist_len = (obj_dim * 0.018).clamp(2.0, 8.0);
+        let (dom_deg, ortho_conf) = estimate_dom_deg(&poly, min_hist_len).unwrap_or((0.0, 0.0));
+        if reg.parent < 0 || !target_set.contains(&(reg.parent as usize)) {
+            parent_dom.insert(idx, dom_deg);
+        }
+        raw_polys.push((idx, poly, [cx, cy], obj_dim, dom_deg, ortho_conf));
+    }
+
+    if target_regions.is_none() {
+        geometry.nodes.clear();
+        geometry.cubics.clear();
+        geometry.cubic_storage_slots = 0;
+    }
+
     let tan_hv = 14.0_f64.to_radians().tan();
 
     #[derive(Clone, Copy)]
@@ -1316,53 +1714,95 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
         Slope([f64; 2], [f64; 2]),
     }
 
-    for region in &mut geometry.regions {
-        if region.contour.len() < 3 {
-            continue;
-        }
-        let local_raw: Vec<[f64; 2]> = region
-            .contour
-            .iter()
-            .map(|&nid| to_local(old_nodes[nid].x, old_nodes[nid].y))
-            .collect();
-        let mut pts = simplify_closed_polygon(&local_raw, 1.05);
+    for (idx, poly, center, obj_dim, own_dom, ortho_conf) in raw_polys {
+        let p_idx = geometry.regions[idx].parent;
+        let dom_deg = if p_idx >= 0 && target_set.contains(&(p_idx as usize)) && ortho_conf < 0.72 {
+            parent_dom.get(&(p_idx as usize)).copied().unwrap_or(own_dom)
+        } else {
+            own_dom
+        };
+        let rad_dom = dom_deg.to_radians();
+        let (sin_d, cos_d) = rad_dom.sin_cos();
+        let [cx, cy] = center;
+        let to_local = |x: f64, y: f64| -> [f64; 2] {
+            let dx = x - cx;
+            let dy = y - cy;
+            [dx * cos_d + dy * sin_d, -dx * sin_d + dy * cos_d]
+        };
+        let to_world = |u: f64, v: f64| -> [f64; 2] {
+            [cx + u * cos_d - v * sin_d, cy + u * sin_d + v * cos_d]
+        };
 
-        // Collapse tiny rounded tip caps (< 2.4 px) connecting longer slanted/straight sides into a sharp corner.
+        let simplify_eps = (obj_dim * 0.012).clamp(1.05, 4.5);
+        let cap_limit = (obj_dim * 0.06).clamp(2.4, 34.0);
+        let min_arm = (obj_dim * 0.075).clamp(4.0, 42.0);
+        let snap_limit = (obj_dim * 0.12).clamp(4.0, 56.0);
+        let min_line_len = (obj_dim * 0.015).clamp(1.0, 6.0);
+
+        let local_raw: Vec<[f64; 2]> = poly.iter().map(|&[x, y]| to_local(x, y)).collect();
+        let mut pts = simplify_closed_polygon(&local_raw, simplify_eps);
+
+        // Collapse 1..=3 short rounded/bevel cap edges connecting longer straight/slanted arms into one sharp corner.
         let mut pruned = true;
         while pruned && pts.len() > 4 {
             pruned = false;
             let k = pts.len();
-            for i in 0..k {
+            'outer: for i in 0..k {
                 let p_prev = pts[(i + k - 1) % k];
                 let p0 = pts[i];
-                let p1 = pts[(i + 1) % k];
-                let p_next = pts[(i + 2) % k];
-                let edge_len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
                 let prev_len = (p0[0] - p_prev[0]).hypot(p0[1] - p_prev[1]);
-                let next_len = (p_next[0] - p1[0]).hypot(p_next[1] - p1[1]);
-                if edge_len < 2.4 && prev_len >= 4.0 && next_len >= 4.0 {
-                    // Check angle between prev and next: if converging corner (|dot| < 0.92), drop cap vertex!
+                if prev_len < min_arm {
+                    continue;
+                }
+                let max_run = 3usize.min(k.saturating_sub(3));
+                for run_len in 1..=max_run {
+                    let p_step_prev = pts[(i + run_len - 1) % k];
+                    let p_end = pts[(i + run_len) % k];
+                    let step_len = (p_end[0] - p_step_prev[0]).hypot(p_end[1] - p_step_prev[1]);
+                    if step_len >= cap_limit {
+                        break;
+                    }
+                    let chord = (p_end[0] - p0[0]).hypot(p_end[1] - p0[1]);
+                    if chord >= cap_limit * 2.0 {
+                        break;
+                    }
+                    let p_next = pts[(i + run_len + 1) % k];
+                    let next_len = (p_next[0] - p_end[0]).hypot(p_next[1] - p_end[1]);
+                    if next_len < min_arm {
+                        continue;
+                    }
                     let u1 = [(p0[0] - p_prev[0]) / prev_len, (p0[1] - p_prev[1]) / prev_len];
-                    let u2 = [(p_next[0] - p1[0]) / next_len, (p_next[1] - p1[1]) / next_len];
+                    let u2 = [(p_next[0] - p_end[0]) / next_len, (p_next[1] - p_end[1]) / next_len];
                     let dot = u1[0] * u2[0] + u1[1] * u2[1];
-                    if dot < 0.92 {
-                        let cross = u1[0] * u2[1] - u1[1] * u2[0];
-                        if cross.abs() > 0.12 {
-                            let dx = p1[0] - p0[0];
-                            let dy = p1[1] - p0[1];
-                            let t = (dx * u2[1] - dy * u2[0]) / cross;
-                            let inter = [p0[0] + t * u1[0], p0[1] + t * u1[1]];
-                            if inter[0].is_finite()
-                                && inter[1].is_finite()
-                                && (inter[0] - p0[0]).hypot(inter[1] - p0[1]) <= 4.0
-                            {
-                                pts[i] = inter;
-                                pts.remove((i + 1) % k);
-                                pruned = true;
-                                break;
+                    let cross = u1[0] * u2[1] - u1[1] * u2[0];
+                    if dot < 0.92 && cross.abs() > 0.12 {
+                        let dx = p_end[0] - p0[0];
+                        let dy = p_end[1] - p0[1];
+                        let t = (dx * u2[1] - dy * u2[0]) / cross;
+                        let inter = [p0[0] + t * u1[0], p0[1] + t * u1[1]];
+                        if inter[0].is_finite()
+                            && inter[1].is_finite()
+                            && (inter[0] - p0[0]).hypot(inter[1] - p0[1]) <= snap_limit
+                            && (inter[0] - p_end[0]).hypot(inter[1] - p_end[1]) <= snap_limit
+                        {
+                            let mut remove_set = Vec::with_capacity(run_len);
+                            for r in 1..=run_len {
+                                remove_set.push((i + r) % k);
                             }
+                            let mut next_pts = Vec::with_capacity(k - run_len);
+                            for j in 0..k {
+                                if j == i {
+                                    next_pts.push(inter);
+                                } else if !remove_set.contains(&j) {
+                                    next_pts.push(pts[j]);
+                                }
+                            }
+                            pts = next_pts;
+                            pruned = true;
+                            break 'outer;
                         }
                     }
+                    break;
                 }
             }
         }
@@ -1376,9 +1816,9 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
             let dx = b[0] - a[0];
             let dy = b[1] - a[1];
             let len = (dx * dx + dy * dy).sqrt();
-            if len >= 1.0 && dy.abs() <= tan_hv * dx.abs() {
+            if len >= min_line_len && dy.abs() <= tan_hv * dx.abs() {
                 lines.push(EdgeLine::Horiz((a[1] + b[1]) * 0.5));
-            } else if len >= 1.0 && dx.abs() <= tan_hv * dy.abs() {
+            } else if len >= min_line_len && dx.abs() <= tan_hv * dy.abs() {
                 lines.push(EdgeLine::Vert((a[0] + b[0]) * 0.5));
             } else {
                 lines.push(EdgeLine::Slope(a, b));
@@ -1423,7 +1863,7 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
                 }
             };
             let snapped = match candidate {
-                Some(p) if p[0].is_finite() && p[1].is_finite() && (p[0] - orig[0]).hypot(p[1] - orig[1]) <= 4.0 => p,
+                Some(p) if p[0].is_finite() && p[1].is_finite() && (p[0] - orig[0]).hypot(p[1] - orig[1]) <= snap_limit => p,
                 _ => orig,
             };
             if sharp_local.last().is_none_or(|prev: &[f64; 2]| (prev[0] - snapped[0]).hypot(prev[1] - snapped[1]) > 1e-3) {
@@ -1437,13 +1877,44 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
         {
             sharp_local.pop();
         }
+
+        // Remove redundant collinear vertices along flat stems/bars.
+        let mut cleaned = true;
+        while cleaned && sharp_local.len() > 3 {
+            cleaned = false;
+            let k = sharp_local.len();
+            for i in 0..k {
+                let a = sharp_local[(i + k - 1) % k];
+                let b = sharp_local[i];
+                let c = sharp_local[(i + 1) % k];
+                let acx = c[0] - a[0];
+                let acy = c[1] - a[1];
+                let ac_len = acx.hypot(acy);
+                let abx = b[0] - a[0];
+                let aby = b[1] - a[1];
+                let ab_len = abx.hypot(aby);
+                let bcx = c[0] - b[0];
+                let bcy = c[1] - b[1];
+                let bc_len = bcx.hypot(bcy);
+                if ac_len > 1e-4 && ab_len > 1e-4 && bc_len > 1e-4 {
+                    let dot = (abx * bcx + aby * bcy) / (ab_len * bc_len);
+                    let dist = (acy * b[0] - acx * b[1] + c[0] * a[1] - c[1] * a[0]).abs() / ac_len;
+                    if dot > 0.998 && dist <= simplify_eps * 0.55 {
+                        sharp_local.remove(i);
+                        cleaned = true;
+                        break;
+                    }
+                }
+            }
+        }
+
         if sharp_local.len() < 3 {
             sharp_local = pts;
         }
 
         let base_node = geometry.nodes.len();
         let count = sharp_local.len();
-        let neighbor = region.parent as i64;
+        let neighbor = geometry.regions[idx].parent as i64;
         let mut new_contour = Vec::with_capacity(count);
         let mut new_edges = Vec::with_capacity(count);
         for (k, &[u, v]) in sharp_local.iter().enumerate() {
@@ -1454,8 +1925,8 @@ pub fn straighten_fitted_geometry(geometry: &mut FittedGeometry) {
             new_contour.push(n0);
             new_edges.push([k as i64, 0, neighbor, n0 as i64, n1 as i64, k as i64, ((k + 1) % count) as i64]);
         }
-        region.contour = new_contour;
-        region.edges = new_edges;
+        geometry.regions[idx].contour = new_contour;
+        geometry.regions[idx].edges = new_edges;
     }
 }
 
@@ -3109,5 +3580,104 @@ mod tests {
         .unwrap();
         let (dx, dy) = crate::pixel_input::extract_image_dpi(&scaled_png).expect("PNG pHYs should encode physical DPI");
         assert!((dx - 600.15).abs() < 1.0 && (dy - 600.15).abs() < 1.0, "got DPI {dx}x{dy}");
+    }
+
+    #[test]
+    fn white_cutout_region_straighten_leaves_zero_seam_cuts() {
+        let w = 64usize;
+        let h = 64usize;
+        let mut lum = vec![255u8; w * h];
+        // Solid black stamp background from (4,4) to (60,60)
+        for y in 4..60 {
+            for x in 4..60 {
+                lum[y * w + x] = 0;
+            }
+        }
+        // White square cutout inside black ink (18..46, 18..46) with rounded corners
+        for y in 18..46 {
+            for x in 18..46 {
+                let dx = if x < 22 { 22 - x } else if x > 41 { x - 41 } else { 0 };
+                let dy = if y < 22 { 22 - y } else if y > 41 { y - 41 } else { 0 };
+                if dx * dx + dy * dy <= 16 {
+                    lum[y * w + x] = 255;
+                }
+            }
+        }
+        let mut region = StampRegion::from_polygon(
+            1,
+            "Cutout".into(),
+            RegionShape::Polygon,
+            vec![[10.0, 10.0], [54.0, 10.0], [54.0, 54.0], [10.0, 54.0]],
+            StampTraceOptions::default(),
+            w,
+            h,
+        )
+        .unwrap();
+        region.straighten_hv = true;
+
+        let (_, geo) = trace_luma_with_regions(
+            w,
+            h,
+            &lum,
+            StampTraceOptions::default(),
+            StampVectorOptions::default(),
+            &[region],
+        )
+        .unwrap();
+        assert_eq!(
+            geo.regions.len(),
+            2,
+            "must have only outer black stamp + inner white cutout with ZERO seam cut contours (got {})",
+            geo.regions.len()
+        );
+        let hole = geo.regions.iter().find(|r| r.bgra[0] >= 128).expect("inner white cutout must exist");
+        assert!(hole.edges.iter().all(|e| e[1] == 0), "straightened white cutout must have no Bezier curves");
+    }
+
+    #[test]
+    fn straighten_scales_cleanly_on_4k_rounded_letter() {
+        // 500 x 700 px tilted rectangle (6 deg) on a 4K+ canvas with 12-16 px beveled corners
+        let rad = 6.0_f64.to_radians();
+        let (sin, cos) = rad.sin_cos();
+        let rot = |u: f64, v: f64| -> [f64; 2] {
+            [2400.0 + u * cos - v * sin, 2200.0 + u * sin + v * cos]
+        };
+        let hw = 250.0;
+        let hh = 350.0;
+        let bevel = 14.0;
+        let pts = [
+            rot(-hw + bevel, -hh),
+            rot(hw - bevel, -hh),
+            rot(hw, -hh + bevel),
+            rot(hw, hh - bevel),
+            rot(hw - bevel, hh),
+            rot(-hw + bevel, hh),
+            rot(-hw, hh - bevel),
+            rot(-hw, -hh + bevel),
+        ];
+        let count = pts.len();
+        let mut geo = FittedGeometry {
+            cubic_storage_slots: 0,
+            cubics: vec![],
+            nodes: pts.iter().map(|&[x, y]| FitNode { x, y, kind: 0, cubic: -1 }).collect(),
+            regions: vec![FitRegion {
+                bgra: [0, 0, 0, 255],
+                pixel_count: 350000,
+                color_index: 0,
+                parent: -1,
+                contour: (0..count).collect(),
+                boundary: vec![],
+                edges: (0..count)
+                    .map(|i| [i as i64, 0, -1, i as i64, ((i + 1) % count) as i64, i as i64, ((i + 1) % count) as i64])
+                    .collect(),
+            }],
+        };
+        straighten_fitted_geometry(&mut geo);
+        assert!(geo.cubics.is_empty());
+        assert_eq!(
+            geo.regions[0].contour.len(),
+            4,
+            "all 4 beveled corners on 4K scale must collapse into 4 sharp orthogonal vertices"
+        );
     }
 }

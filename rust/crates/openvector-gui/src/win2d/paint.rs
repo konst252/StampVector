@@ -751,3 +751,32 @@ pub fn paint_vector_filled_gdi(
         RestoreDC(mem_dc, saved);
     }
 }
+
+/// Draw a crisp curved Undo (`is_redo = false`) or Redo (`is_redo = true`) arrow icon inside `r`.
+pub fn paint_undo_redo_icon(mem_dc: HDC, r: Rect, is_redo: bool, color_rgb: u32) {
+    let cx = r.x + r.w / 2;
+    let cy = r.y + r.h / 2;
+    let dir = if is_redo { 1 } else { -1 };
+    let px = |dx: i32| cx + dx * dir;
+    let pts = [
+        POINT { x: px(-6), y: cy + 5 },
+        POINT { x: px(-8), y: cy - 3 },
+        POINT { x: px(0), y: cy - 5 },
+        POINT { x: px(6), y: cy - 1 },
+    ];
+    unsafe {
+        let saved = SaveDC(mem_dc);
+        let pen = CreatePen(PS_SOLID, 2, colorref(color_rgb));
+        let old_pen = SelectObject(mem_dc, pen);
+        PolyBezier(mem_dc, pts.as_ptr(), 4);
+        // Arrowhead at (px(6), cy - 1) pointing along dir
+        let tip_x = px(7);
+        let tip_y = cy - 1;
+        MoveToEx(mem_dc, px(3), cy - 5, std::ptr::null_mut());
+        LineTo(mem_dc, tip_x, tip_y);
+        LineTo(mem_dc, px(2), cy + 2);
+        SelectObject(mem_dc, old_pen);
+        DeleteObject(pen);
+        RestoreDC(mem_dc, saved);
+    }
+}

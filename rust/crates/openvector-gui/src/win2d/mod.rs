@@ -164,6 +164,7 @@ struct Snapshot {
     options: StampTraceOptions,
     vector_options: StampVectorOptions,
     regions: Vec<StampRegion>,
+    baked_regions: Vec<StampRegion>,
     selected_regions: Vec<u64>,
     fill_color: [u8; 3],
     vector_applied: bool,
@@ -204,6 +205,7 @@ struct RegionManipState {
     region_id: u64,
     start_img: [f64; 2],
     orig_regions: Vec<(u64, usize, usize, usize, usize, Vec<[f64; 2]>, Option<f64>, Option<[f64; 2]>)>,
+    orig_full_regions: Vec<StampRegion>,
     changed: bool,
 }
 
@@ -260,6 +262,7 @@ struct DocumentTab {
     options: StampTraceOptions,
     vector_options: StampVectorOptions,
     regions: Vec<StampRegion>,
+    baked_regions: Vec<StampRegion>,
     next_region_id: u64,
     selected_regions: Vec<u64>,
     isolate_region_preview: bool,
@@ -374,6 +377,7 @@ struct AppState {
     vector_options: StampVectorOptions,
     show_advanced: bool,
     regions: Vec<StampRegion>,
+    baked_regions: Vec<StampRegion>,
     next_region_id: u64,
     selected_regions: Vec<u64>,
     isolate_region_preview: bool,
@@ -435,6 +439,7 @@ impl AppState {
             options,
             vector_options,
             regions: Vec::new(),
+            baked_regions: Vec::new(),
             selected_regions: Vec::new(),
             fill_color: [0, 0, 0],
             vector_applied: false,
@@ -475,6 +480,7 @@ impl AppState {
             vector_options,
             show_advanced: false,
             regions: Vec::new(),
+            baked_regions: Vec::new(),
             next_region_id: 1,
             selected_regions: Vec::new(),
             isolate_region_preview: false,
@@ -539,6 +545,7 @@ impl AppState {
             tab.options = self.options;
             tab.vector_options = self.vector_options;
             tab.regions = self.regions.clone();
+            tab.baked_regions = self.baked_regions.clone();
             tab.next_region_id = self.next_region_id;
             tab.selected_regions = self.selected_regions.clone();
             tab.isolate_region_preview = self.isolate_region_preview;
@@ -580,6 +587,7 @@ impl AppState {
         self.options = tab.options;
         self.vector_options = tab.vector_options;
         self.regions = tab.regions;
+        self.baked_regions = tab.baked_regions;
         self.next_region_id = tab.next_region_id;
         self.selected_regions = tab.selected_regions;
         self.isolate_region_preview = tab.isolate_region_preview;
@@ -633,6 +641,7 @@ impl AppState {
             self.overlay_cache = None;
             self.vector_vp_cache = None;
             self.regions.clear();
+            self.baked_regions.clear();
             self.selected_regions.clear();
             self.isolate_region_preview = false;
             self.fill_color = [0, 0, 0];
@@ -695,6 +704,7 @@ impl AppState {
             options: self.options,
             vector_options: self.vector_options,
             regions: self.regions.clone(),
+            baked_regions: self.baked_regions.clone(),
             selected_regions: self.selected_regions.clone(),
             fill_color: self.fill_color,
             vector_applied: self.vector_applied,
@@ -716,13 +726,43 @@ impl AppState {
         self.history_index = self.history.len() - 1;
     }
 
+    fn region_has_edits(&self, r: &StampRegion) -> bool {
+        r.options != self.options
+            || r.alphamax.is_some()
+            || r.opttolerance.is_some()
+            || r.smooth_max_step.is_some()
+            || r.subpixel_snap.is_some()
+            || r.smoothness.is_some()
+            || r.curve_complexity.is_some()
+            || r.detect_corners.is_some()
+            || r.straighten_hv
+            || r.rotation_deg.abs() > 1e-4
+            || r.symmetry.is_some()
+    }
+
+    fn bake_region(&mut self, mut region: StampRegion) {
+        if self.region_has_edits(&region) {
+            region.id = 0;
+            self.baked_regions.push(region);
+        }
+    }
+
+    fn combined_trace_regions(&self) -> Vec<StampRegion> {
+        let mut combined = Vec::with_capacity(self.baked_regions.len() + self.regions.len());
+        combined.extend(self.baked_regions.iter().cloned());
+        combined.extend(self.regions.iter().cloned());
+        combined
+    }
+
     fn apply_snapshot(&mut self, snap: Snapshot) {
         let needs_trace = self.options != snap.options
             || self.vector_options != snap.vector_options
-            || self.regions != snap.regions;
+            || self.regions != snap.regions
+            || self.baked_regions != snap.baked_regions;
         self.options = snap.options;
         self.vector_options = snap.vector_options;
         self.regions = snap.regions;
+        self.baked_regions = snap.baked_regions;
         self.selected_regions = snap.selected_regions;
         self.fill_color = snap.fill_color;
         self.vector_applied = snap.vector_applied;
@@ -849,7 +889,7 @@ impl AppState {
         self.latest_gen = self.worker.submit_trace(
             self.options,
             self.vector_options,
-            self.regions.clone(),
+            self.combined_trace_regions(),
             trace_vectors,
         );
         self.invalidate();
@@ -1073,12 +1113,13 @@ impl AppState {
         let export_res = if let Some(geo) = &self.geometry {
             export_stamp_transparent_png_with_physical_size(src.width, src.height, None, Some(geo), 1.0, fill_rgb, page_size_pt)
         } else {
+            let all_regions = self.combined_trace_regions();
             openvector::stamp_trace::prepare_mask_from_luma_with_regions(
                 src.width,
                 src.height,
                 &src.full_luma,
                 self.options,
-                &self.regions,
+                &all_regions,
             )
             .and_then(|mask| {
                 let mut bgra = Vec::with_capacity(mask.len() * 4);
@@ -1205,6 +1246,7 @@ impl AppState {
                             options: self.options,
                             vector_options: self.vector_options,
                             regions: Vec::new(),
+                            baked_regions: Vec::new(),
                             next_region_id: 1,
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
@@ -1231,6 +1273,7 @@ impl AppState {
                     }
                     self.busy = false;
                     self.regions.clear();
+                    self.baked_regions.clear();
                     self.selected_regions.clear();
                     self.isolate_region_preview = false;
                     self.fill_color = [0, 0, 0];
@@ -1271,6 +1314,7 @@ impl AppState {
                             options: self.options,
                             vector_options: self.vector_options,
                             regions: Vec::new(),
+                            baked_regions: Vec::new(),
                             next_region_id: 1,
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
@@ -1315,6 +1359,7 @@ impl AppState {
                             options: self.options,
                             vector_options: self.vector_options,
                             regions: Vec::new(),
+                            baked_regions: Vec::new(),
                             next_region_id: 1,
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
@@ -1340,6 +1385,7 @@ impl AppState {
                         self.active_tab = self.tabs.len() - 1;
                     }
                     self.regions.clear();
+                    self.baked_regions.clear();
                     self.selected_regions.clear();
                     self.isolate_region_preview = false;
                     self.fill_color = [0, 0, 0];
@@ -1380,6 +1426,7 @@ impl AppState {
                             options: self.options,
                             vector_options: self.vector_options,
                             regions: Vec::new(),
+                            baked_regions: Vec::new(),
                             next_region_id: 1,
                             selected_regions: Vec::new(),
                             isolate_region_preview: false,
@@ -1537,7 +1584,17 @@ impl AppState {
         if self.selected_regions.is_empty() {
             return;
         }
-        self.regions.retain(|r| !self.selected_regions.contains(&r.id));
+        let selected = self.selected_regions.clone();
+        let to_bake: Vec<StampRegion> = self
+            .regions
+            .iter()
+            .filter(|r| selected.contains(&r.id))
+            .cloned()
+            .collect();
+        for r in to_bake {
+            self.bake_region(r);
+        }
+        self.regions.retain(|r| !selected.contains(&r.id));
         self.selected_regions.clear();
         self.isolate_region_preview = false;
         self.push_history();
@@ -1730,7 +1787,10 @@ impl AppState {
                 self.toggle_select_region_id(id, ctrl);
             }
             HitAction::DeleteRegion(id) => {
-                self.regions.retain(|r| r.id != id);
+                if let Some(pos) = self.regions.iter().position(|r| r.id == id) {
+                    let removed = self.regions.remove(pos);
+                    self.bake_region(removed);
+                }
                 self.selected_regions.retain(|&x| x != id);
                 if self.selected_regions.is_empty() {
                     self.isolate_region_preview = false;
@@ -1739,7 +1799,7 @@ impl AppState {
                 self.request_trace(true);
             }
             HitAction::ResetLeftSettings => {
-                let had_regions = !self.regions.is_empty();
+                let had_regions = !self.regions.is_empty() || !self.baked_regions.is_empty();
                 self.compare_mode = CompareMode::SideBySide;
                 self.toggle_show_original = false;
                 self.overlay_enabled = true;
@@ -1757,6 +1817,7 @@ impl AppState {
                 self.selected_regions.clear();
                 self.isolate_region_preview = false;
                 self.regions.clear();
+                self.baked_regions.clear();
                 self.compute_layout();
                 if self.source.is_some() {
                     self.fit();
@@ -1771,7 +1832,10 @@ impl AppState {
             }
             HitAction::DeleteAllRegions => {
                 if !self.regions.is_empty() {
-                    self.regions.clear();
+                    let existing = std::mem::take(&mut self.regions);
+                    for r in existing {
+                        self.bake_region(r);
+                    }
                     self.selected_regions.clear();
                     self.isolate_region_preview = false;
                     self.region_draw = None;
@@ -2000,37 +2064,6 @@ impl AppState {
                 self.push_history();
                 self.request_trace(true);
             }
-            HitAction::ResetLeftSettings => {
-                let had_regions = !self.regions.is_empty();
-                self.compare_mode = CompareMode::SideBySide;
-                self.toggle_show_original = false;
-                self.overlay_enabled = true;
-                self.overlay_only_original = false;
-                self.overlay_only_vector = false;
-                self.overlay_color = 0xef4444;
-                self.overlay_opacity = 0.60;
-                self.show_paths = false;
-                self.path_stroke_width = 1;
-                self.contour_color = DEFAULT_CONTOUR_COLOR;
-                self.tool = Tool::Pan;
-                self.region_shape = RegionShape::Rect;
-                self.region_draw = None;
-                self.region_manip = None;
-                self.selected_regions.clear();
-                self.isolate_region_preview = false;
-                self.regions.clear();
-                self.compute_layout();
-                if self.source.is_some() {
-                    self.fit();
-                }
-                if had_regions {
-                    self.push_history();
-                    self.request_trace(true);
-                } else {
-                    self.status_error = false;
-                    self.status = "Настройки левой панели сброшены".into();
-                }
-            }
             HitAction::ToggleSubpixelSnap => {
                 if !self.selected_regions.is_empty() {
                     for r in &mut self.regions {
@@ -2044,37 +2077,6 @@ impl AppState {
                 }
                 self.push_history();
                 self.request_trace(true);
-            }
-            HitAction::ResetLeftSettings => {
-                let had_regions = !self.regions.is_empty();
-                self.compare_mode = CompareMode::SideBySide;
-                self.toggle_show_original = false;
-                self.overlay_enabled = true;
-                self.overlay_only_original = false;
-                self.overlay_only_vector = false;
-                self.overlay_color = 0xef4444;
-                self.overlay_opacity = 0.60;
-                self.show_paths = false;
-                self.path_stroke_width = 1;
-                self.contour_color = DEFAULT_CONTOUR_COLOR;
-                self.tool = Tool::Pan;
-                self.region_shape = RegionShape::Rect;
-                self.region_draw = None;
-                self.region_manip = None;
-                self.selected_regions.clear();
-                self.isolate_region_preview = false;
-                self.regions.clear();
-                self.compute_layout();
-                if self.source.is_some() {
-                    self.fit();
-                }
-                if had_regions {
-                    self.push_history();
-                    self.request_trace(true);
-                } else {
-                    self.status_error = false;
-                    self.status = "Настройки левой панели сброшены".into();
-                }
             }
             HitAction::ToggleAdvanced => {
                 self.show_advanced = !self.show_advanced;
@@ -2130,37 +2132,6 @@ impl AppState {
                 }
                 self.push_history();
                 self.request_trace(true);
-            }
-            HitAction::ResetLeftSettings => {
-                let had_regions = !self.regions.is_empty();
-                self.compare_mode = CompareMode::SideBySide;
-                self.toggle_show_original = false;
-                self.overlay_enabled = true;
-                self.overlay_only_original = false;
-                self.overlay_only_vector = false;
-                self.overlay_color = 0xef4444;
-                self.overlay_opacity = 0.60;
-                self.show_paths = false;
-                self.path_stroke_width = 1;
-                self.contour_color = DEFAULT_CONTOUR_COLOR;
-                self.tool = Tool::Pan;
-                self.region_shape = RegionShape::Rect;
-                self.region_draw = None;
-                self.region_manip = None;
-                self.selected_regions.clear();
-                self.isolate_region_preview = false;
-                self.regions.clear();
-                self.compute_layout();
-                if self.source.is_some() {
-                    self.fit();
-                }
-                if had_regions {
-                    self.push_history();
-                    self.request_trace(true);
-                } else {
-                    self.status_error = false;
-                    self.status = "Настройки левой панели сброшены".into();
-                }
             }
             HitAction::RestoreOriginal => {
                 if let Some(first) = self.history.first().cloned() {
@@ -2354,6 +2325,15 @@ impl AppState {
         draw_text(mem_dc, self.fonts.bold, Rect::new(42, 0, 128, HEADER_H), &format!("StampVector {}", env!("CARGO_PKG_VERSION")), TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         self.draw_btn(&mut next_id, hover, Rect::new(174, 8, 146, 30), "Открыть файл / PDF", true, false, false, HitAction::Open);
         self.draw_btn(&mut next_id, hover, Rect::new(328, 8, 128, 30), "Вставить (Ctrl+V)", true, false, false, HitAction::Paste);
+        let center_x = (w / 2).clamp(468 + 42, (w - 246 - 42).max(468 + 42));
+        let undo_btn = Rect::new(center_x - 40, 8, 36, 30);
+        let redo_btn = Rect::new(center_x + 4, 8, 36, 30);
+        let can_undo_hdr = self.history_index > 0;
+        let can_redo_hdr = self.history_index + 1 < self.history.len();
+        self.draw_btn(&mut next_id, hover, undo_btn, "", can_undo_hdr, false, false, HitAction::Undo);
+        paint_undo_redo_icon(mem_dc, undo_btn, false, if can_undo_hdr { TEXT } else { MUTED });
+        self.draw_btn(&mut next_id, hover, redo_btn, "", can_redo_hdr, false, false, HitAction::Redo);
+        paint_undo_redo_icon(mem_dc, redo_btn, true, if can_redo_hdr { TEXT } else { MUTED });
         self.draw_btn(&mut next_id, hover, Rect::new(w - 234, 8, 108, 30), "Обновления", true, false, false, HitAction::CheckUpdates);
         self.draw_btn(&mut next_id, hover, Rect::new(w - 118, 8, 106, 30), "О программе", true, false, false, HitAction::About);
 
@@ -3773,10 +3753,18 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                             if !ctrl {
                                 if let Some((rid, kind, cur)) = app.hit_region_manip(pane_idx, x, y) {
                                     app.canvas_cursor = cur;
-                                    let orig_regions = if kind == HandleKind::Move {
+                                    let orig_full_regions: Vec<StampRegion> = if kind == HandleKind::Move {
                                         app.regions
                                             .iter()
                                             .filter(|r| app.selected_regions.contains(&r.id))
+                                            .cloned()
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    let orig_regions = if kind == HandleKind::Move {
+                                        orig_full_regions
+                                            .iter()
                                             .map(|r| (r.id, r.x, r.y, r.width, r.height, r.polygon.clone(), r.symmetry_axis, r.pivot))
                                             .collect()
                                     } else {
@@ -3792,6 +3780,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                                         region_id: rid,
                                         start_img: pt,
                                         orig_regions,
+                                        orig_full_regions,
                                         changed: false,
                                     });
                                     app.invalidate();
@@ -4106,6 +4095,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
             app.pan_drag = None;
             if let Some(manip) = app.region_manip.take() {
                 if manip.changed {
+                    if manip.kind == HandleKind::Move {
+                        for old_r in manip.orig_full_regions {
+                            if app.region_has_edits(&old_r) {
+                                let moved_id = old_r.id;
+                                app.bake_region(old_r);
+                                if let Some(moved_r) = app.regions.iter_mut().find(|r| r.id == moved_id) {
+                                    moved_r.options = app.options;
+                                    moved_r.alphamax = None;
+                                    moved_r.opttolerance = None;
+                                    moved_r.smooth_max_step = None;
+                                    moved_r.subpixel_snap = None;
+                                    moved_r.smoothness = None;
+                                    moved_r.curve_complexity = None;
+                                    moved_r.detect_corners = None;
+                                    moved_r.straighten_hv = false;
+                                    moved_r.rotation_deg = 0.0;
+                                    moved_r.pivot = None;
+                                    moved_r.symmetry = None;
+                                    moved_r.symmetry_axis = None;
+                                }
+                            }
+                        }
+                    }
                     app.push_history();
                     app.request_trace(true);
                 }
