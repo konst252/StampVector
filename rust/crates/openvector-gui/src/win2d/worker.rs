@@ -12,6 +12,7 @@ use openvector::{
     contour_fitting::FittedGeometry,
     image_input::decode_image,
     pdf_input::{inspect_pdf, is_pdf, rasterize_pdf_page, PdfInfo},
+    pdf_vector::import_pdf_vector_page,
     stamp_trace::{
         luminance_composited_on_white, prepare_mask_from_luma_with_regions,
         render_stamp_vector_bgra, trace_luma_with_regions, StampRegion, StampTraceOptions,
@@ -62,6 +63,19 @@ pub enum WorkerCommand {
         options: StampTraceOptions,
         vector_options: StampVectorOptions,
     },
+    LoadPdfVectorPage {
+        path: PathBuf,
+        bytes: Arc<Vec<u8>>,
+        page_1based: usize,
+    },
+    RenderPdfPreview {
+        req_id: u64,
+        bytes: Arc<Vec<u8>>,
+        page_1based: usize,
+    },
+    SetSource {
+        image: LoadedImage,
+    },
     LoadEncodedBytes {
         title: String,
         bytes: Vec<u8>,
@@ -96,6 +110,24 @@ pub enum WorkerEvent {
         path: PathBuf,
         bytes: Arc<Vec<u8>>,
         info: PdfInfo,
+    },
+    PdfPreviewReady {
+        req_id: u64,
+        page_1based: usize,
+        width: usize,
+        height: usize,
+        bgra: Arc<Vec<u8>>,
+    },
+    PdfVectorLoaded {
+        image: LoadedImage,
+        geometry: Arc<FittedGeometry>>,
+        result_w: usize,
+        result_h: usize,
+        result_bgra: Arc<Vec<u8>>,
+        mask: Arc<Vec<u8>>,
+        elapsed_ms: u64,
+        contours: usize,
+        stitched_joins: usize,
     },
     Loaded {
         image: LoadedImage,
@@ -552,6 +584,93 @@ fn worker_loop(hwnd: HWND, latest_gen: Arc<AtomicU64>, shared: Arc<(Mutex<QueueS
                 }
                 Err(err) => push_event(hwnd, &shared, WorkerEvent::Error(err)),
             },
+            WorkerCommand::LoadPdfVectorPage { path, bytes, page_1based } => {
+                let t0 = Instant::now();
+                match import_pdf_vector_page(&bytes, page_1based.saturating_sub(1)) {
+                    Ok(imported) => {
+                        let base = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "document.pdf".into());
+                        let title = format!("{base} (стр. {page_1based})");
+                        let loaded = build_loaded_image(
+                            path,
+                            title,
+                            imported.width,
+                            imported.height,
+                            &imported.binary.bgra,
+                        );
+                        source = Some(loaded.clone());
+                        let long = imported.width.max(imported.height);
+                        let preview_scale = if long > MAX_DISPLAY_DIM {
+                            MAX_DISPLAY_DIM as f64 / long as f64
+                        } else {
+                            1.0
+                        };
+                        match render_stamp_vector_bgra(
+                            imported.width,
+                            imported.height,
+                            &imported.geometry,
+                            preview_scale,
+                            true,
+                        ) {
+                            Ok((pw, ph, trans_bgra)) => {
+                                let mut opaque_bgra = Vec::with_capacity(pw * ph * 4);
+                                let mut mask = Vec::with_capacity(pw * ph);
+                                for p in trans_bgra.chunks_exact(4) {
+                                    let a = p[3];
+                                    mask.push(a);
+                                    let v = 255 - a;
+                                    opaque_bgra.extend_from_slice(&[v, v, v, 255]);
+                                }
+                                let contours = imported
+                                    .geometry
+                                    .regions
+                                    .iter()
+                                    .filter(|r| r.bgra[0] < 128 && r.bgra[1] < 128 && r.bgra[2] < 128)
+                                    .count();
+                                push_event(
+                                    hwnd,
+                                    &shared,
+                                    WorkerEvent::PdfVectorLoaded {
+                                        image: loaded,
+                                        geometry: Arc::new(imported.geometry),
+                                        result_w: pw,
+                                        result_h: ph,
+                                        result_bgra: Arc::new(opaque_bgra),
+                                        mask: Arc::new(mask),
+                                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                                        contours,
+                                        stitched_joins: imported.stitched_joins,
+                                    },
+                                );
+                            }
+                            Err(err) => push_event(hwnd, &shared, WorkerEvent::Error(err)),
+                        }
+                    }
+                    Err(err) => push_event(hwnd, &shared, WorkerEvent::Error(err)),
+                }
+            }
+            WorkerCommand::RenderPdfPreview { req_id, bytes, page_1based } => {
+                if let Ok(decoded) = rasterize_pdf_page(&bytes, page_1based.saturating_sub(1), 96) {
+                    let white = flatten_on_white(&decoded.bgra);
+                    let (pw, ph, thumb) = downsample_bgra(&white, decoded.width, decoded.height, 260);
+                    push_event(
+                        hwnd,
+                        &shared,
+                        WorkerEvent::PdfPreviewReady {
+                            req_id,
+                            page_1based,
+                            width: pw,
+                            height: ph,
+                            bgra: Arc::new(thumb),
+                        },
+                    );
+                }
+            }
+            WorkerCommand::SetSource { image } => {
+                source = Some(image);
+            }
             WorkerCommand::LoadEncodedBytes { title, bytes, options, vector_options } => {
                 let path = PathBuf::from(&title);
                 handle_decoded_bytes(

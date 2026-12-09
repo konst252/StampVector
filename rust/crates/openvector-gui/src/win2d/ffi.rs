@@ -139,6 +139,13 @@ pub struct CHOOSECOLORW {
     pub lpTemplateName: *const u16,
 }
 
+#[repr(C)]
+pub struct COPYDATASTRUCT {
+    pub dwData: usize,
+    pub cbData: DWORD,
+    pub lpData: *const c_void,
+}
+
 pub const CC_RGBINIT: DWORD = 0x0000_0001;
 pub const CC_FULLOPEN: DWORD = 0x0000_0002;
 
@@ -199,6 +206,7 @@ pub const WM_MBUTTONDOWN: UINT = 0x0207;
 pub const WM_MBUTTONUP: UINT = 0x0208;
 pub const WM_MOUSEWHEEL: UINT = 0x020A;
 pub const WM_DROPFILES: UINT = 0x0233;
+pub const WM_COPYDATA: UINT = 0x004A;
 pub const WM_MOUSELEAVE: UINT = 0x02A3;
 pub const WM_APP: UINT = 0x8000;
 
@@ -271,6 +279,7 @@ pub const MB_ICONERROR: UINT = 0x0000_0010;
 pub const IDYES: i32 = 6;
 pub const SW_SHOWNORMAL: i32 = 1;
 pub const SW_MAXIMIZE: i32 = 3;
+pub const SW_RESTORE: i32 = 9;
 
 pub const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
 pub const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
@@ -341,6 +350,10 @@ unsafe extern "system" {
     pub fn KillTimer(hWnd: HWND, uIDEvent: usize) -> BOOL;
     pub fn ScreenToClient(hWnd: HWND, lpPoint: *mut POINT) -> BOOL;
     pub fn GetSystemMetrics(nIndex: i32) -> i32;
+    pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    pub fn SendMessageW(hWnd: HWND, Msg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
+    pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn IsIconic(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]

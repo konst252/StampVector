@@ -1,5 +1,5 @@
 use crate::{Arguments,Result,read_bytes,read_json,print_json,recent_index};
-use openvector::{palette::CoreSession,image_document::{ImageDocument,TaskResult,AutomaticSelection,DocumentSnapshot},profile_palette::PaletteRuntime,saved_profiles::{SavedAdvancedProfiles,RecentBasicProfiles},settings_profile::{SettingsProfile,default_batch_profile,default_selected_profile,batch_profile_controls,apply_advanced_profile,apply_basic_profile,run_advanced_profile,run_basic_profile},batch_queue::{BatchQueue,OverwriteDecision},batch_runner::{BatchRunner,read_batch_configuration},bitmap_export::{BitmapExportInput,BitmapExportOptions,BitmapExportError,BitmapFormat},pdf_input::{is_pdf,rasterize_pdf_page},stamp_trace::{StampRegion,StampTraceOptions,StampVectorOptions,export_stamp_transparent_png_with_color,parse_hex_rgb,trace_stamp_with_regions},svg::export_stamp_svg_with_color,vector_output::VectorOutputInput};
+use openvector::{palette::CoreSession,image_document::{ImageDocument,TaskResult,AutomaticSelection,DocumentSnapshot},profile_palette::PaletteRuntime,saved_profiles::{SavedAdvancedProfiles,RecentBasicProfiles},settings_profile::{SettingsProfile,default_batch_profile,default_selected_profile,batch_profile_controls,apply_advanced_profile,apply_basic_profile,run_advanced_profile,run_basic_profile},batch_queue::{BatchQueue,OverwriteDecision},batch_runner::{BatchRunner,read_batch_configuration},bitmap_export::{BitmapExportInput,BitmapExportOptions,BitmapExportError,BitmapFormat},pdf_input::{is_pdf,rasterize_pdf_page},pdf_vector::import_pdf_vector_page,stamp_trace::{StampRegion,StampTraceOptions,StampVectorOptions,export_stamp_transparent_png_with_color,parse_hex_rgb,trace_stamp_with_regions},svg::export_stamp_svg_with_color,vector_output::VectorOutputInput};
 use serde_json::{json,Value};
 use std::{path::{Path,PathBuf,Component},io::{Write,IsTerminal},fs::OpenOptions,sync::atomic::Ordering};
 struct ProfileChoice{list:SavedAdvancedProfiles,filename:String,profile:SettingsProfile}
@@ -112,7 +112,7 @@ fn parse_f64_arg(args:&Arguments,name:&str,default:f64,min:f64,max:f64)->Result<
     Ok(v)
 }
 pub fn vectorize(args:&[String])->Result<()>{
-    let args=Arguments::parse(args,&["output","format","filename","edits","profile","profiles-file","recent-file","recent-index","scale","layout","dxf-mode","stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-adaptive-block","stamp-adaptive-bias","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing","stamp-smoothness","stamp-curve-complexity","stamp-alphamax","stamp-smooth-step","stamp-opttolerance","stamp-regions","stamp-color","pdf-page","pdf-dpi"],&["force","flatten","thin-stroke","compact","shrink-source","stamp","stamp-invert","stamp-preserve-details","stamp-adaptive","stamp-subpixel","no-stamp-subpixel"])?;
+    let args=Arguments::parse(args,&["output","format","filename","edits","profile","profiles-file","recent-file","recent-index","scale","layout","dxf-mode","stamp-threshold","stamp-min-pixels","stamp-thickness","stamp-uniform-stroke","stamp-adaptive-block","stamp-adaptive-bias","stamp-denoise","stamp-contrast","stamp-sharpness","stamp-repair","stamp-contour-smoothing","stamp-smoothness","stamp-curve-complexity","stamp-alphamax","stamp-smooth-step","stamp-opttolerance","stamp-regions","stamp-color","pdf-page","pdf-dpi"],&["force","flatten","thin-stroke","compact","shrink-source","stamp","stamp-invert","stamp-preserve-details","stamp-adaptive","stamp-subpixel","no-stamp-subpixel","pdf-vector"])?;
     if args.positionals.len()!=1{return Err("Choose exactly one input image. Use vectorize --help for syntax.".into())}
     let input=&args.positionals[0];
     if input=="-"&&args.get("filename").is_none_or(str::is_empty){return Err("Binary stdin requires --filename with the source image name.".into())}
@@ -177,8 +177,13 @@ pub fn vectorize(args:&[String])->Result<()>{
             parse_hex_rgb(hex).ok_or_else(||format!("Invalid --stamp-color HEX value: {hex} (expected #RRGGBB)."))?
         }else{[0,0,0]};
         let source_name=if input=="-"{args.get("filename").unwrap()}else{input};
-        let (decoded,_)=source_decoded(source_name,&encoded,pdf_page,pdf_dpi)?;
-        let (binary,geometry)=trace_stamp_with_regions(decoded.width,decoded.height,&decoded.bgra,stamp_options,vector_options,&regions,None)?;
+        let (binary,geometry)=if is_pdf(&encoded)&&args.flag("pdf-vector")&&regions.is_empty(){
+            let imported=import_pdf_vector_page(&encoded,pdf_page)?;
+            (imported.binary,imported.geometry)
+        }else{
+            let (decoded,_)=source_decoded(source_name,&encoded,pdf_page,pdf_dpi)?;
+            trace_stamp_with_regions(decoded.width,decoded.height,&decoded.bgra,stamp_options,vector_options,&regions,None)?
+        };
         let bytes=if format=="png"{
             export_stamp_transparent_png_with_color(binary.width,binary.height,Some(&binary.bgra),Some(&geometry),scale,fill_rgb)?
         }else if format=="pdf"{

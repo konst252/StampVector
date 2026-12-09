@@ -104,11 +104,14 @@ const PAPER_BORDER: u32 = 0xcbd5e1;
 const DANGER: u32 = 0xef4444;
 
 const HEADER_H: i32 = 46;
+const TAB_BAR_H: i32 = 30;
 const PALETTE_BAR_H: i32 = 34;
 const FOOTER_H: i32 = 28;
 const LEFT_W: i32 = 216;
 const SPLITTER_W: i32 = 5;
 
+const DEFAULT_CONTOUR_COLOR: u32 = 0xff6b00;
+const STARTUP_FILE_COOKIE: usize = 0x5356_3135;
 const TIMER_TRACE_RELEASE: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -141,6 +144,19 @@ impl SliderKey {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PdfImportMode {
+    Vector,
+    Raster,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaletteTarget {
+    Fill,
+    Contour,
+    Overlay,
+}
+
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     options: StampTraceOptions,
@@ -149,6 +165,8 @@ struct Snapshot {
     selected_regions: Vec<u64>,
     fill_color: [u8; 3],
     vector_applied: bool,
+    pure_vector_pdf: bool,
+    pure_vector_geometry: Option<Arc<FittedGeometry>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -210,7 +228,34 @@ struct PdfModal {
     bytes: Arc<Vec<u8>>,
     info: PdfInfo,
     page_1based: usize,
+    mode: PdfImportMode,
     dpi: u32,
+    preview_req_id: u64,
+    preview_page: usize,
+    preview: Option<(usize, usize, Arc<Vec<u8>>)>,
+}
+
+struct DocumentTab {
+    source: LoadedImage,
+    result_w: usize,
+    result_h: usize,
+    result_bgra: Option<Arc<Vec<u8>>>,
+    vector_mask: Option<Arc<Vec<u8>>>,
+    geometry: Option<Arc<FittedGeometry>>,
+    pure_vector_pdf: bool,
+    options: StampTraceOptions,
+    vector_options: StampVectorOptions,
+    regions: Vec<StampRegion>,
+    next_region_id: u64,
+    selected_regions: Vec<u64>,
+    isolate_region_preview: bool,
+    fill_color: [u8; 3],
+    vector_applied: bool,
+    history: Vec<Snapshot>,
+    history_index: usize,
+    view: CanvasView,
+    status: String,
+    status_error: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -222,11 +267,12 @@ enum HitAction {
     SavePng,
     CheckUpdates,
     About,
+    SwitchTab(usize),
+    CloseTab(usize),
     Compare(CompareMode),
     ToggleOverlayEnabled,
     ToggleOverlayOnlyOriginal,
     ToggleOverlayOnlyVector,
-    OverlayColor(u32),
     Tool(Tool),
     RegionShapeMode(RegionShape),
     ZoomFit,
@@ -234,7 +280,6 @@ enum HitAction {
     ZoomStep(i32),
     ToggleShowPaths,
     SetPathStrokeWidth(i32),
-    ContourColor(u32),
     SelectRegion(Option<u64>),
     DeleteRegion(u64),
     DeleteAllRegions,
@@ -244,7 +289,8 @@ enum HitAction {
     RotateDelta(i32),
     RotateReset,
     ApplySymmetry(SymmetryMode),
-    SelectFillColor([u8; 3]),
+    SetPaletteTarget(PaletteTarget),
+    SelectPaletteColor([u8; 3]),
     OpenColorSpectrum,
     ApplyVector,
     ToggleInvert,
@@ -258,6 +304,7 @@ enum HitAction {
     RestoreOriginal,
     Splitter,
     CanvasPane(usize),
+    PdfMode(PdfImportMode),
     PdfPageDelta(i32),
     PdfDpi(u32),
     PdfConfirm,
@@ -283,12 +330,15 @@ struct AppState {
     panel_width: i32,
 
     // Document & render caches
+    tabs: Vec<DocumentTab>,
+    active_tab: usize,
     source: Option<LoadedImage>,
     result_w: usize,
     result_h: usize,
     result_bgra: Option<Arc<Vec<u8>>>,
     vector_mask: Option<Arc<Vec<u8>>>,
     geometry: Option<Arc<FittedGeometry>>,
+    pure_vector_pdf: bool,
     overlay_cache: Option<(Arc<Vec<u8>>, u32, OverlayBitmap)>,
     vector_vp_cache: Option<VectorViewportCache>,
 
@@ -302,6 +352,7 @@ struct AppState {
     isolate_region_preview: bool,
     region_shape: RegionShape,
     fill_color: [u8; 3],
+    palette_target: PaletteTarget,
     palette_colors: Vec<[u8; 3]>,
     custom_colors: [u32; 16],
     vector_applied: bool,
@@ -337,6 +388,7 @@ struct AppState {
 
     // Status & modal
     pdf_modal: Option<PdfModal>,
+    pdf_preview_seq: u64,
     status: String,
     status_error: bool,
     busy: bool,
@@ -359,13 +411,17 @@ impl AppState {
             selected_regions: Vec::new(),
             fill_color: [0, 0, 0],
             vector_applied: false,
+            pure_vector_pdf: false,
+            pure_vector_geometry: None,
         };
         let mut palette_colors: Vec<[u8; 3]> = DEFAULT_STAMP_COLORS.iter().map(|c| c.0).collect();
         palette_colors.extend_from_slice(&[
+            [0xFF, 0x6B, 0x00], // Bright Orange (contour default)
+            [0x00, 0xE5, 0xFF], // Bright Cyan
+            [0xFA, 0xCC, 0x15], // Vivid Yellow
             [0x1E, 0x3A, 0x8A], // Navy
             [0x99, 0x1B, 0x1B], // Burgundy
             [0x0F, 0x76, 0x6E], // Teal
-            [0xEA, 0x58, 0x0C], // Orange
             [0x33, 0x41, 0x55], // Slate
         ]);
         Self {
@@ -376,12 +432,15 @@ impl AppState {
             client_w: 1280,
             client_h: 800,
             panel_width: 318,
+            tabs: Vec::new(),
+            active_tab: 0,
             source: None,
             result_w: 0,
             result_h: 0,
             result_bgra: None,
             vector_mask: None,
             geometry: None,
+            pure_vector_pdf: false,
             overlay_cache: None,
             vector_vp_cache: None,
             options,
@@ -393,6 +452,7 @@ impl AppState {
             isolate_region_preview: false,
             region_shape: RegionShape::Rect,
             fill_color: [0, 0, 0],
+            palette_target: PaletteTarget::Fill,
             palette_colors,
             custom_colors: [0x00ffffff; 16],
             vector_applied: false,
@@ -410,7 +470,7 @@ impl AppState {
             overlay_opacity: 0.60,
             show_paths: false,
             path_stroke_width: 1,
-            contour_color: ACCENT,
+            contour_color: DEFAULT_CONTOUR_COLOR,
             tool: Tool::Pan,
             hits: Vec::new(),
             hover_id: None,
@@ -422,11 +482,129 @@ impl AppState {
             region_manip: None,
             mouse_tracking: false,
             pdf_modal: None,
+            pdf_preview_seq: 0,
             status: "Готово".into(),
             status_error: false,
             busy: false,
             latest_gen: 0,
             pending_final_trace: false,
+        }
+    }
+
+    fn has_tab_bar(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    fn body_top(&self) -> i32 {
+        HEADER_H + if self.has_tab_bar() { TAB_BAR_H } else { 0 }
+    }
+
+    fn sync_active_tab(&mut self) {
+        if let (Some(src), Some(tab)) = (&self.source, self.tabs.get_mut(self.active_tab)) {
+            tab.source = src.clone();
+            tab.result_w = self.result_w;
+            tab.result_h = self.result_h;
+            tab.result_bgra = self.result_bgra.clone();
+            tab.vector_mask = self.vector_mask.clone();
+            tab.geometry = self.geometry.clone();
+            tab.pure_vector_pdf = self.pure_vector_pdf;
+            tab.options = self.options;
+            tab.vector_options = self.vector_options;
+            tab.regions = self.regions.clone();
+            tab.next_region_id = self.next_region_id;
+            tab.selected_regions = self.selected_regions.clone();
+            tab.isolate_region_preview = self.isolate_region_preview;
+            tab.fill_color = self.fill_color;
+            tab.vector_applied = self.vector_applied;
+            tab.history = self.history.clone();
+            tab.history_index = self.history_index;
+            tab.view = self.view;
+            tab.status = self.status.clone();
+            tab.status_error = self.status_error;
+        }
+    }
+
+    fn load_from_tab_index(&mut self, idx: usize) {
+        let Some(tab) = self.tabs.get(idx).cloned() else {
+            return;
+        };
+        self.active_tab = idx;
+        self.source = Some(tab.source.clone());
+        self.result_w = tab.result_w;
+        self.result_h = tab.result_h;
+        self.result_bgra = tab.result_bgra;
+        self.vector_mask = tab.vector_mask;
+        self.geometry = tab.geometry;
+        self.pure_vector_pdf = tab.pure_vector_pdf;
+        self.overlay_cache = None;
+        self.vector_vp_cache = None;
+        self.options = tab.options;
+        self.vector_options = tab.vector_options;
+        self.regions = tab.regions;
+        self.next_region_id = tab.next_region_id;
+        self.selected_regions = tab.selected_regions;
+        self.isolate_region_preview = tab.isolate_region_preview;
+        self.fill_color = tab.fill_color;
+        self.vector_applied = tab.vector_applied;
+        self.history = tab.history;
+        self.history_index = tab.history_index;
+        self.view = tab.view;
+        self.status = tab.status;
+        self.status_error = tab.status_error;
+        self.region_draw = None;
+        self.region_manip = None;
+        self.busy = false;
+        self.worker.submit_load(WorkerCommand::SetSource { image: tab.source });
+        self.compute_layout();
+    }
+
+    fn switch_tab(&mut self, idx: usize) {
+        if idx == self.active_tab || idx >= self.tabs.len() {
+            return;
+        }
+        self.sync_active_tab();
+        self.load_from_tab_index(idx);
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        if self.tabs.len() == 1 {
+            self.tabs.clear();
+            self.active_tab = 0;
+            self.source = None;
+            self.result_w = 0;
+            self.result_h = 0;
+            self.result_bgra = None;
+            self.vector_mask = None;
+            self.geometry = None;
+            self.pure_vector_pdf = false;
+            self.overlay_cache = None;
+            self.vector_vp_cache = None;
+            self.regions.clear();
+            self.selected_regions.clear();
+            self.isolate_region_preview = false;
+            self.vector_applied = false;
+            self.region_draw = None;
+            self.region_manip = None;
+            self.status = "Готово".into();
+            self.status_error = false;
+            self.compute_layout();
+            return;
+        }
+        self.sync_active_tab();
+        self.tabs.remove(idx);
+        let next_idx = if idx < self.active_tab {
+            self.active_tab - 1
+        } else {
+            self.active_tab.min(self.tabs.len() - 1)
+        };
+        if idx == self.active_tab {
+            self.load_from_tab_index(next_idx);
+        } else {
+            self.active_tab = next_idx;
+            self.compute_layout();
         }
     }
 
@@ -458,6 +636,8 @@ impl AppState {
             selected_regions: self.selected_regions.clone(),
             fill_color: self.fill_color,
             vector_applied: self.vector_applied,
+            pure_vector_pdf: self.pure_vector_pdf,
+            pure_vector_geometry: if self.pure_vector_pdf { self.geometry.clone() } else { None },
         }
     }
 
@@ -484,9 +664,33 @@ impl AppState {
         self.selected_regions = snap.selected_regions;
         self.fill_color = snap.fill_color;
         self.vector_applied = snap.vector_applied;
+        self.pure_vector_pdf = snap.pure_vector_pdf;
         self.vector_vp_cache = None;
         if self.selected_regions.is_empty() {
             self.isolate_region_preview = false;
+        }
+        if snap.pure_vector_pdf {
+            if let Some(geo) = snap.pure_vector_geometry {
+                if let Some(src) = &self.source {
+                    if let Ok((pw, ph, trans_bgra)) = openvector::stamp_trace::render_stamp_vector_bgra(
+                        src.width,
+                        src.height,
+                        &geo,
+                        1.0,
+                        true,
+                    ) {
+                        let mask: Vec<u8> = trans_bgra.chunks_exact(4).map(|p| p[3]).collect();
+                        self.result_w = pw;
+                        self.result_h = ph;
+                        self.vector_mask = Some(Arc::new(mask));
+                        self.geometry = Some(geo);
+                        self.refresh_preview_colors();
+                        self.status_error = false;
+                        self.status = "Вектор PDF восстановлен".into();
+                        return;
+                    }
+                }
+            }
         }
         if needs_trace {
             self.request_trace(true);
@@ -576,6 +780,7 @@ impl AppState {
         if self.source.is_none() {
             return;
         }
+        self.pure_vector_pdf = false;
         self.busy = true;
         self.status_error = false;
         self.status = if trace_vectors { "Трассировка…".into() } else { "Предпросмотр…".into() };
@@ -601,9 +806,9 @@ impl AppState {
         self.panel_width = self.panel_width.clamp(236, max_right.min(400));
 
         let center_x = LEFT_W;
-        let center_y = HEADER_H;
+        let center_y = self.body_top();
         let center_w = (cw - LEFT_W - SPLITTER_W - self.panel_width).max(160);
-        let center_h = (ch - HEADER_H - PALETTE_BAR_H - FOOTER_H).max(160);
+        let center_h = (ch - center_y - PALETTE_BAR_H - FOOTER_H).max(160);
 
         match self.compare_mode {
             CompareMode::SideBySide => {
@@ -672,6 +877,23 @@ impl AppState {
         }
     }
 
+    fn open_or_focus_file(&mut self, path: PathBuf) {
+        let is_pdf_file = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if !is_pdf_file {
+            let norm = path.to_string_lossy().to_lowercase();
+            self.sync_active_tab();
+            if let Some(idx) = self.tabs.iter().position(|t| t.source.path.to_string_lossy().to_lowercase() == norm) {
+                self.switch_tab(idx);
+                self.invalidate();
+                return;
+            }
+        }
+        self.open_file(path);
+    }
+
     fn save_svg_dialog(&mut self) {
         let Some(geo) = &self.geometry else {
             self.status_error = true;
@@ -694,6 +916,7 @@ impl AppState {
             "SVG вектор (*.svg)\0*.svg\0\0",
             "svg",
             &default_name,
+            src.path.parent(),
         ) else {
             return;
         };
@@ -739,6 +962,7 @@ impl AppState {
             "Векторный PDF (*.pdf)\0*.pdf\0\0",
             "pdf",
             &default_name,
+            src.path.parent(),
         ) else {
             return;
         };
@@ -778,6 +1002,7 @@ impl AppState {
             "PNG изображение (*.png)\0*.png\0\0",
             "png",
             &default_name,
+            src.path.parent(),
         ) else {
             return;
         };
@@ -866,23 +1091,157 @@ impl AppState {
                     self.busy = false;
                     self.status_error = false;
                     self.status = format!("PDF: {} стр.", info.page_count);
+                    self.pdf_preview_seq += 1;
+                    let req_id = self.pdf_preview_seq;
+                    self.worker.submit_load(WorkerCommand::RenderPdfPreview {
+                        req_id,
+                        bytes: bytes.clone(),
+                        page_1based: 1,
+                    });
                     self.pdf_modal = Some(PdfModal {
                         path,
                         bytes,
                         info,
                         page_1based: 1,
+                        mode: PdfImportMode::Vector,
                         dpi: 300,
+                        preview_req_id: req_id,
+                        preview_page: 1,
+                        preview: None,
                     });
                 }
-                WorkerEvent::Loaded { image } => {
+                WorkerEvent::PdfPreviewReady { req_id, page_1based, width, height, bgra } => {
+                    if let Some(pdf) = &mut self.pdf_modal {
+                        if pdf.preview_req_id == req_id && pdf.page_1based == page_1based {
+                            pdf.preview_page = page_1based;
+                            pdf.preview = Some((width, height, bgra));
+                        }
+                    }
+                }
+                WorkerEvent::PdfVectorLoaded {
+                    image,
+                    geometry,
+                    result_w,
+                    result_h,
+                    result_bgra,
+                    mask,
+                    elapsed_ms,
+                    contours,
+                    stitched_joins,
+                } => {
+                    if self.source.is_some() {
+                        self.sync_active_tab();
+                        self.tabs.push(DocumentTab {
+                            source: image.clone(),
+                            result_w,
+                            result_h,
+                            result_bgra: Some(result_bgra.clone()),
+                            vector_mask: Some(mask.clone()),
+                            geometry: Some(geometry.clone()),
+                            pure_vector_pdf: true,
+                            options: self.options,
+                            vector_options: self.vector_options,
+                            regions: Vec::new(),
+                            next_region_id: 1,
+                            selected_regions: Vec::new(),
+                            isolate_region_preview: false,
+                            fill_color: [0, 0, 0],
+                            vector_applied: true,
+                            history: Vec::new(),
+                            history_index: 0,
+                            view: CanvasView::default(),
+                            status: String::new(),
+                            status_error: false,
+                        });
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                    self.busy = false;
                     self.regions.clear();
                     self.selected_regions.clear();
                     self.isolate_region_preview = false;
-                    self.vector_applied = false;
+                    self.fill_color = [0, 0, 0];
+                    self.vector_applied = true;
+                    self.pure_vector_pdf = true;
+                    self.palette_target = PaletteTarget::Fill;
                     self.vector_vp_cache = None;
                     self.next_region_id = 1;
+                    self.result_w = result_w;
+                    self.result_h = result_h;
+                    self.result_bgra = Some(result_bgra);
+                    self.vector_mask = Some(mask);
+                    self.geometry = Some(geometry);
+                    self.overlay_cache = None;
+                    self.view.img_w = image.width as f64;
+                    self.view.img_h = image.height as f64;
+                    self.source = Some(image.clone());
                     self.history = vec![self.snapshot()];
                     self.history_index = 0;
+                    if self.tabs.is_empty() {
+                        self.tabs.push(DocumentTab {
+                            source: image,
+                            result_w,
+                            result_h,
+                            result_bgra: self.result_bgra.clone(),
+                            vector_mask: self.vector_mask.clone(),
+                            geometry: self.geometry.clone(),
+                            pure_vector_pdf: true,
+                            options: self.options,
+                            vector_options: self.vector_options,
+                            regions: Vec::new(),
+                            next_region_id: 1,
+                            selected_regions: Vec::new(),
+                            isolate_region_preview: false,
+                            fill_color: [0, 0, 0],
+                            vector_applied: true,
+                            history: self.history.clone(),
+                            history_index: 0,
+                            view: self.view,
+                            status: String::new(),
+                            status_error: false,
+                        });
+                        self.active_tab = 0;
+                    }
+                    self.compute_layout();
+                    self.fit();
+                    self.status_error = false;
+                    self.status = format!("Вектор PDF · {elapsed_ms} мс · {contours} контуров · {stitched_joins} сшивок");
+                    self.sync_active_tab();
+                }
+                WorkerEvent::Loaded { image } => {
+                    if self.source.is_some() {
+                        self.sync_active_tab();
+                        self.tabs.push(DocumentTab {
+                            source: image.clone(),
+                            result_w: 0,
+                            result_h: 0,
+                            result_bgra: None,
+                            vector_mask: None,
+                            geometry: None,
+                            pure_vector_pdf: false,
+                            options: self.options,
+                            vector_options: self.vector_options,
+                            regions: Vec::new(),
+                            next_region_id: 1,
+                            selected_regions: Vec::new(),
+                            isolate_region_preview: false,
+                            fill_color: [0, 0, 0],
+                            vector_applied: false,
+                            history: Vec::new(),
+                            history_index: 0,
+                            view: CanvasView::default(),
+                            status: String::new(),
+                            status_error: false,
+                        });
+                        self.active_tab = self.tabs.len() - 1;
+                    }
+                    self.regions.clear();
+                    self.selected_regions.clear();
+                    self.isolate_region_preview = false;
+                    self.fill_color = [0, 0, 0];
+                    self.vector_applied = false;
+                    self.pure_vector_pdf = false;
+                    self.vector_vp_cache = None;
+                    self.next_region_id = 1;
                     self.result_w = 0;
                     self.result_h = 0;
                     self.result_bgra = None;
@@ -891,11 +1250,39 @@ impl AppState {
                     self.overlay_cache = None;
                     self.view.img_w = image.width as f64;
                     self.view.img_h = image.height as f64;
-                    self.source = Some(image);
+                    self.source = Some(image.clone());
+                    self.history = vec![self.snapshot()];
+                    self.history_index = 0;
+                    if self.tabs.is_empty() {
+                        self.tabs.push(DocumentTab {
+                            source: image,
+                            result_w: 0,
+                            result_h: 0,
+                            result_bgra: None,
+                            vector_mask: None,
+                            geometry: None,
+                            pure_vector_pdf: false,
+                            options: self.options,
+                            vector_options: self.vector_options,
+                            regions: Vec::new(),
+                            next_region_id: 1,
+                            selected_regions: Vec::new(),
+                            isolate_region_preview: false,
+                            fill_color: [0, 0, 0],
+                            vector_applied: false,
+                            history: self.history.clone(),
+                            history_index: 0,
+                            view: self.view,
+                            status: String::new(),
+                            status_error: false,
+                        });
+                        self.active_tab = 0;
+                    }
                     self.compute_layout();
                     self.fit();
                     self.status_error = false;
                     self.status = "Трассировка…".into();
+                    self.sync_active_tab();
                 }
                 WorkerEvent::Traced {
                     gen_id,
@@ -1139,8 +1526,13 @@ impl AppState {
                 self.worker.submit_load(WorkerCommand::CheckUpdates);
             }
             HitAction::About => show_about_dialog(self.hwnd),
+            HitAction::SwitchTab(idx) => self.switch_tab(idx),
+            HitAction::CloseTab(idx) => self.close_tab(idx),
             HitAction::Compare(mode) => {
                 self.compare_mode = mode;
+                if mode == CompareMode::Overlay && !self.vector_applied {
+                    self.palette_target = PaletteTarget::Overlay;
+                }
                 self.compute_layout();
             }
             HitAction::ToggleOverlayEnabled => {
@@ -1160,9 +1552,6 @@ impl AppState {
                     self.overlay_only_original = false;
                     self.overlay_enabled = true;
                 }
-            }
-            HitAction::OverlayColor(rgb) => {
-                self.overlay_color = rgb;
             }
             HitAction::Tool(t) => {
                 self.tool = t;
@@ -1190,13 +1579,12 @@ impl AppState {
             }
             HitAction::ToggleShowPaths => {
                 self.show_paths = !self.show_paths;
+                if self.show_paths && !self.vector_applied {
+                    self.palette_target = PaletteTarget::Contour;
+                }
             }
             HitAction::SetPathStrokeWidth(width) => {
                 self.path_stroke_width = width.clamp(1, 2);
-            }
-            HitAction::ContourColor(rgb) => {
-                self.contour_color = rgb;
-                self.show_paths = true;
             }
             HitAction::SelectRegion(None) => {
                 self.selected_regions.clear();
@@ -1324,20 +1712,57 @@ impl AppState {
                     self.request_trace(true);
                 }
             }
-            HitAction::SelectFillColor(rgb) => {
-                if self.vector_applied {
-                    self.fill_color = rgb;
-                    self.refresh_preview_colors();
-                    self.push_history();
-                    self.status_error = false;
-                    self.status = format!("Заливка вектора: {}", format_rgb_hex(rgb));
+            HitAction::SetPaletteTarget(target) => {
+                self.palette_target = target;
+            }
+            HitAction::SelectPaletteColor(rgb) => {
+                let col_u32 = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
+                match self.palette_target {
+                    PaletteTarget::Fill => {
+                        if self.vector_applied {
+                            self.fill_color = rgb;
+                            self.refresh_preview_colors();
+                            self.push_history();
+                            self.status_error = false;
+                            self.status = format!("Заливка вектора: {}", format_rgb_hex(rgb));
+                        }
+                    }
+                    PaletteTarget::Contour => {
+                        self.contour_color = col_u32;
+                        self.show_paths = true;
+                        self.status_error = false;
+                        self.status = format!("Цвет контура: {}", format_rgb_hex(rgb));
+                    }
+                    PaletteTarget::Overlay => {
+                        self.overlay_color = col_u32;
+                        self.overlay_enabled = true;
+                        self.status_error = false;
+                        self.status = format!("Цвет наложения: {}", format_rgb_hex(rgb));
+                    }
                 }
             }
             HitAction::OpenColorSpectrum => {
-                if self.vector_applied {
-                    let initial_cref = ((self.fill_color[2] as u32) << 16)
-                        | ((self.fill_color[1] as u32) << 8)
-                        | (self.fill_color[0] as u32);
+                let target_enabled = match self.palette_target {
+                    PaletteTarget::Fill => self.vector_applied,
+                    PaletteTarget::Contour | PaletteTarget::Overlay => self.source.is_some(),
+                };
+                if target_enabled {
+                    let cur_rgb = match self.palette_target {
+                        PaletteTarget::Fill => self.fill_color,
+                        PaletteTarget::Contour => [
+                            ((self.contour_color >> 16) & 0xff) as u8,
+                            ((self.contour_color >> 8) & 0xff) as u8,
+                            (self.contour_color & 0xff) as u8,
+                        ],
+                        PaletteTarget::Overlay => [
+                            ((self.overlay_color >> 16) & 0xff) as u8,
+                            ((self.overlay_color >> 8) & 0xff) as u8,
+                            (self.overlay_color & 0xff) as u8,
+                        ],
+                    };
+                    let initial_cref = ((cur_rgb[2] as u32) << 16)
+                        | ((cur_rgb[1] as u32) << 8)
+                        | (cur_rgb[0] as u32);
                     let mut cc = CHOOSECOLORW {
                         lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
                         hwndOwner: self.hwnd,
@@ -1358,11 +1783,26 @@ impl AppState {
                         if !self.palette_colors.contains(&rgb) {
                             self.palette_colors.push(rgb);
                         }
-                        self.fill_color = rgb;
-                        self.refresh_preview_colors();
-                        self.push_history();
+                        let col_u32 = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
+                        match self.palette_target {
+                            PaletteTarget::Fill => {
+                                self.fill_color = rgb;
+                                self.refresh_preview_colors();
+                                self.push_history();
+                                self.status = format!("Добавлен цвет заливки: {}", format_rgb_hex(rgb));
+                            }
+                            PaletteTarget::Contour => {
+                                self.contour_color = col_u32;
+                                self.show_paths = true;
+                                self.status = format!("Добавлен цвет контура: {}", format_rgb_hex(rgb));
+                            }
+                            PaletteTarget::Overlay => {
+                                self.overlay_color = col_u32;
+                                self.overlay_enabled = true;
+                                self.status = format!("Добавлен цвет наложения: {}", format_rgb_hex(rgb));
+                            }
+                        }
                         self.status_error = false;
-                        self.status = format!("Добавлен цвет заливки: {}", format_rgb_hex(rgb));
                     }
                 }
             }
@@ -1370,6 +1810,7 @@ impl AppState {
                 if self.geometry.is_some() {
                     self.vector_applied = true;
                     self.fill_color = [0, 0, 0];
+                    self.palette_target = PaletteTarget::Fill;
                     self.refresh_preview_colors();
                     self.push_history();
                     self.status_error = false;
@@ -1465,10 +1906,30 @@ impl AppState {
                     self.apply_snapshot(first);
                 }
             }
+            HitAction::PdfMode(mode) => {
+                if let Some(pdf) = &mut self.pdf_modal {
+                    pdf.mode = mode;
+                }
+            }
             HitAction::PdfPageDelta(d) => {
+                let mut preview_cmd = None;
                 if let Some(pdf) = &mut self.pdf_modal {
                     let next = (pdf.page_1based as i32 + d).clamp(1, pdf.info.page_count as i32) as usize;
-                    pdf.page_1based = next;
+                    if next != pdf.page_1based {
+                        pdf.page_1based = next;
+                        pdf.preview = None;
+                        self.pdf_preview_seq += 1;
+                        let req_id = self.pdf_preview_seq;
+                        pdf.preview_req_id = req_id;
+                        preview_cmd = Some(WorkerCommand::RenderPdfPreview {
+                            req_id,
+                            bytes: pdf.bytes.clone(),
+                            page_1based: next,
+                        });
+                    }
+                }
+                if let Some(cmd) = preview_cmd {
+                    self.worker.submit_load(cmd);
                 }
             }
             HitAction::PdfDpi(dpi) => {
@@ -1480,15 +1941,27 @@ impl AppState {
                 if let Some(pdf) = self.pdf_modal.take() {
                     self.busy = true;
                     self.status_error = false;
-                    self.status = format!("Рендеринг стр. {} PDF ({} DPI)…", pdf.page_1based, pdf.dpi);
-                    self.worker.submit_load(WorkerCommand::LoadPdfPage {
-                        path: pdf.path,
-                        bytes: pdf.bytes,
-                        page_1based: pdf.page_1based,
-                        dpi: pdf.dpi,
-                        options: self.options,
-                        vector_options: self.vector_options,
-                    });
+                    match pdf.mode {
+                        PdfImportMode::Vector => {
+                            self.status = format!("Векторный импорт стр. {} PDF…", pdf.page_1based);
+                            self.worker.submit_load(WorkerCommand::LoadPdfVectorPage {
+                                path: pdf.path,
+                                bytes: pdf.bytes,
+                                page_1based: pdf.page_1based,
+                            });
+                        }
+                        PdfImportMode::Raster => {
+                            self.status = format!("Рендеринг стр. {} PDF ({} DPI)…", pdf.page_1based, pdf.dpi);
+                            self.worker.submit_load(WorkerCommand::LoadPdfPage {
+                                path: pdf.path,
+                                bytes: pdf.bytes,
+                                page_1based: pdf.page_1based,
+                                dpi: pdf.dpi,
+                                options: self.options,
+                                vector_options: self.vector_options,
+                            });
+                        }
+                    }
                 }
             }
             HitAction::PdfCancel => {
@@ -1514,29 +1987,34 @@ impl AppState {
         let mut next_id = 1u32;
 
         // 1. Background fill
-        let body_h = (ch_palette_y(h) - HEADER_H).max(160);
+        let top_y = self.body_top();
+        let body_h = (ch_palette_y(h) - top_y).max(160);
         {
             let buf = self.backbuffer.pixels_mut();
             fill_rect(buf, w, h, Rect::new(0, 0, w, h), BG_DARK);
             fill_rect(buf, w, h, Rect::new(0, 0, w, HEADER_H), SURFACE);
             fill_rect(buf, w, h, Rect::new(0, HEADER_H - 1, w, 1), BORDER);
+            if top_y > HEADER_H {
+                fill_rect(buf, w, h, Rect::new(0, HEADER_H, w, TAB_BAR_H), SURFACE);
+                fill_rect(buf, w, h, Rect::new(0, top_y - 1, w, 1), BORDER);
+            }
             fill_rect(buf, w, h, Rect::new(0, ch_palette_y(h), w, PALETTE_BAR_H), SURFACE);
             fill_rect(buf, w, h, Rect::new(0, ch_palette_y(h), w, 1), BORDER);
             fill_rect(buf, w, h, Rect::new(0, ch_footer_y(h), w, FOOTER_H), SURFACE);
             fill_rect(buf, w, h, Rect::new(0, ch_footer_y(h), w, 1), BORDER);
-            fill_rect(buf, w, h, Rect::new(0, HEADER_H, LEFT_W, body_h), SURFACE);
-            fill_rect(buf, w, h, Rect::new(LEFT_W - 1, HEADER_H, 1, body_h), BORDER);
+            fill_rect(buf, w, h, Rect::new(0, top_y, LEFT_W, body_h), SURFACE);
+            fill_rect(buf, w, h, Rect::new(LEFT_W - 1, top_y, 1, body_h), BORDER);
 
             let right_x = w - self.panel_width;
-            fill_rect(buf, w, h, Rect::new(right_x - SPLITTER_W, HEADER_H, SPLITTER_W, body_h), BG_DARK);
-            fill_rect(buf, w, h, Rect::new(right_x - 1, HEADER_H, 1, body_h), BORDER);
-            fill_rect(buf, w, h, Rect::new(right_x, HEADER_H, self.panel_width, body_h), SURFACE);
+            fill_rect(buf, w, h, Rect::new(right_x - SPLITTER_W, top_y, SPLITTER_W, body_h), BG_DARK);
+            fill_rect(buf, w, h, Rect::new(right_x - 1, top_y, 1, body_h), BORDER);
+            fill_rect(buf, w, h, Rect::new(right_x, top_y, self.panel_width, body_h), SURFACE);
             draw_seal_logo(buf, w, h, Rect::new(12, 11, 24, 24));
         }
 
         self.hits.push(HitItem {
             id: next_id,
-            rect: Rect::new(w - self.panel_width - SPLITTER_W, HEADER_H, SPLITTER_W + 2, body_h),
+            rect: Rect::new(w - self.panel_width - SPLITTER_W, top_y, SPLITTER_W + 2, body_h),
             action: HitAction::Splitter,
             enabled: true,
             cursor: IDC_SIZEWE,
@@ -1551,7 +2029,7 @@ impl AppState {
             let card_h = 150;
             let card = Rect::new(
                 LEFT_W + (center_w - card_w).max(0) / 2,
-                HEADER_H + (center_h - card_h).max(0) / 2,
+                top_y + (center_h - card_h).max(0) / 2,
                 card_w,
                 card_h,
             );
@@ -1582,7 +2060,7 @@ impl AppState {
             if self.pane_count == 2 {
                 let div_x = self.pane_bounds[0].right();
                 let buf = self.backbuffer.pixels_mut();
-                fill_rect(buf, w, h, Rect::new(div_x, HEADER_H, 4, body_h), BORDER);
+                fill_rect(buf, w, h, Rect::new(div_x, top_y, 4, body_h), BORDER);
             }
             for pane_idx in 0..self.pane_count {
                 let vp = self.pane_bounds[pane_idx];
@@ -1615,6 +2093,11 @@ impl AppState {
         self.draw_btn(&mut next_id, hover, Rect::new(328, 8, 128, 30), "Вставить (Ctrl+V)", true, false, false, HitAction::Paste);
         self.draw_btn(&mut next_id, hover, Rect::new(w - 234, 8, 108, 30), "Обновления", true, false, false, HitAction::CheckUpdates);
         self.draw_btn(&mut next_id, hover, Rect::new(w - 118, 8, 106, 30), "О программе", true, false, false, HitAction::About);
+
+        // 3b. Document Tab Bar (if tabs exist)
+        if self.has_tab_bar() {
+            self.paint_tab_bar(&mut next_id, hover);
+        }
 
         // 4. Left Sidebar (Compare mode, Tools/Zoom, Regions)
         self.paint_left_panel(&mut next_id, hover);
@@ -1945,11 +2428,52 @@ impl AppState {
         draw_text(mem_dc, self.fonts.small, pill, label, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
+    fn paint_tab_bar(&mut self, next_id: &mut u32, hover: Option<u32>) {
+        let w = self.backbuffer.width;
+        let ty = HEADER_H + 3;
+        let th = TAB_BAR_H - 6;
+        let tab_count = self.tabs.len();
+        if tab_count == 0 {
+            return;
+        }
+        let max_w = (w - 48).max(140);
+        let tab_w = (max_w / tab_count as i32).clamp(120, 220);
+        let mut tx = 10;
+        let titles: Vec<String> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i == self.active_tab {
+                    self.source
+                        .as_ref()
+                        .map_or_else(|| t.source.display_name.clone(), |s| s.display_name.clone())
+                } else {
+                    t.source.display_name.clone()
+                }
+            })
+            .collect();
+        for (i, title) in titles.iter().enumerate() {
+            if tx + tab_w > w - 38 {
+                break;
+            }
+            let active = i == self.active_tab;
+            let body_r = Rect::new(tx, ty, tab_w - 24, th);
+            let close_r = Rect::new(tx + tab_w - 22, ty, 20, th);
+            self.draw_btn(next_id, hover, body_r, title, true, active, false, HitAction::SwitchTab(i));
+            self.draw_btn(next_id, hover, close_r, "×", true, false, false, HitAction::CloseTab(i));
+            tx += tab_w + 6;
+        }
+        if tx + 28 <= w - 8 {
+            self.draw_btn(next_id, hover, Rect::new(tx, ty, 26, th), "+", true, false, false, HitAction::Open);
+        }
+    }
+
     fn paint_left_panel(&mut self, next_id: &mut u32, hover: Option<u32>) {
         let mem_dc = self.backbuffer.mem_dc;
         let x = 10;
         let pw = LEFT_W - 20;
-        let mut y = HEADER_H + 10;
+        let mut y = self.body_top() + 10;
 
         draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "СРАВНЕНИЕ", MUTED, DT_LEFT | DT_SINGLELINE);
         y += 20;
@@ -1968,26 +2492,6 @@ impl AppState {
             self.draw_btn(next_id, hover, Rect::new(x, y, hw, 25), "Ориг.", true, self.overlay_only_original, false, HitAction::ToggleOverlayOnlyOriginal);
             self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 25), "Вектор", true, self.overlay_only_vector, false, HitAction::ToggleOverlayOnlyVector);
             y += 30;
-
-            let swatches = [
-                0xef4444u32, 0x3b6cf6, 0x16a34a, 0xf97316,
-                0x67e8f9, 0xd1d5db, 0xfde047, 0x000000,
-            ];
-            let bw = self.backbuffer.width;
-            let bh = self.backbuffer.height;
-            for (i, &col) in swatches.iter().enumerate() {
-                let col_idx = (i % 4) as i32;
-                let row_idx = (i / 4) as i32;
-                let sr = Rect::new(x + col_idx * 32, y + row_idx * 24, 24, 18);
-                let active = self.overlay_color == col;
-                {
-                    let buf = self.backbuffer.pixels_mut();
-                    rounded_rect(buf, bw, bh, sr, 4.0, col, Some(if active { 0xffffff } else { CONTROL_BORDER }));
-                }
-                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::OverlayColor(col), enabled: true, cursor: IDC_HAND });
-                *next_id += 1;
-            }
-            y += 48;
             let pct_str = format!("{:.0}%", self.overlay_opacity * 100.0);
             y = self.draw_slider(next_id, hover, x, y, pw, "Прозрачность", &pct_str, SliderKey::OverlayOpacity, 0, 100, 10);
         }
@@ -2016,28 +2520,7 @@ impl AppState {
         y += 28;
         self.draw_btn(next_id, hover, Rect::new(x, y, hw, 24), "1 пикс.", self.geometry.is_some(), self.path_stroke_width == 1, false, HitAction::SetPathStrokeWidth(1));
         self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 24), "2 пикс.", self.geometry.is_some(), self.path_stroke_width == 2, false, HitAction::SetPathStrokeWidth(2));
-        y += 28;
-        if self.compare_mode != CompareMode::Overlay {
-            draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 15), "Цвет контура:", MUTED, DT_LEFT | DT_SINGLELINE);
-            y += 17;
-            let c_swatches = [0x3b6cf6u32, 0xef4444, 0x16a34a, 0xf97316, 0x06b6d4, 0xfacc15];
-            let bw_buf = self.backbuffer.width;
-            let bh_buf = self.backbuffer.height;
-            let sw_w = (pw - 5 * 4) / 6;
-            for (i, &col) in c_swatches.iter().enumerate() {
-                let sr = Rect::new(x + (i as i32) * (sw_w + 4), y, sw_w, 20);
-                let active = self.contour_color == col;
-                let hovered = hover == Some(*next_id);
-                {
-                    let buf = self.backbuffer.pixels_mut();
-                    rounded_rect(buf, bw_buf, bh_buf, sr, 4.0, col, Some(if active { 0xffffff } else if hovered { MUTED } else { CONTROL_BORDER }));
-                }
-                self.hits.push(HitItem { id: *next_id, rect: sr, action: HitAction::ContourColor(col), enabled: true, cursor: IDC_HAND });
-                *next_id += 1;
-            }
-            y += 26;
-        }
-        y += 4;
+        y += 30;
 
         draw_text(mem_dc, self.fonts.small, Rect::new(x, y, pw, 16), "ОБЛАСТИ (CTRL+КЛИК)", MUTED, DT_LEFT | DT_SINGLELINE);
         y += 19;
@@ -2068,24 +2551,49 @@ impl AppState {
     }
 
     fn paint_bottom_palette(&mut self, next_id: &mut u32, hover: Option<u32>) {
-        let mem_dc = self.backbuffer.mem_dc;
         let w = self.backbuffer.width;
         let py = ch_palette_y(self.backbuffer.height);
-        let enabled = self.vector_applied;
+        let target = self.palette_target;
+        let sy = py + (PALETTE_BAR_H - 22) / 2;
 
-        draw_text(
-            mem_dc,
-            self.fonts.small,
-            Rect::new(12, py, 140, PALETTE_BAR_H),
-            if enabled { "Палитра заливки:" } else { "Палитра (после «Применить»):" },
-            if enabled { TEXT } else { MUTED },
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-        );
+        // Unified target switcher pills: Заливка | Контур | Наложение
+        let targets = [
+            (PaletteTarget::Fill, "Заливка", ((self.fill_color[0] as u32) << 16) | ((self.fill_color[1] as u32) << 8) | (self.fill_color[2] as u32), 78),
+            (PaletteTarget::Contour, "Контур", self.contour_color, 74),
+            (PaletteTarget::Overlay, "Наложение", self.overlay_color, 96),
+        ];
+        let mut sx = 10;
+        for (tgt, label, dot_col, bw_btn) in targets {
+            let r = Rect::new(sx, sy, bw_btn, 22);
+            self.draw_btn(next_id, hover, r, &format!("  {label}"), true, target == tgt, false, HitAction::SetPaletteTarget(tgt));
+            let bw_buf = self.backbuffer.width;
+            let bh_buf = self.backbuffer.height;
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw_buf, bh_buf, Rect::new(sx + 6, sy + 6, 10, 10), 2.0, dot_col, Some(0xffffff));
+            sx += bw_btn + 4;
+        }
+        sx += 6;
 
-        let mut sx = 160;
-        let sw_w = 28;
+        let enabled = match target {
+            PaletteTarget::Fill => self.vector_applied,
+            PaletteTarget::Contour | PaletteTarget::Overlay => self.source.is_some(),
+        };
+        let active_rgb = match target {
+            PaletteTarget::Fill => self.fill_color,
+            PaletteTarget::Contour => [
+                ((self.contour_color >> 16) & 0xff) as u8,
+                ((self.contour_color >> 8) & 0xff) as u8,
+                (self.contour_color & 0xff) as u8,
+            ],
+            PaletteTarget::Overlay => [
+                ((self.overlay_color >> 16) & 0xff) as u8,
+                ((self.overlay_color >> 8) & 0xff) as u8,
+                (self.overlay_color & 0xff) as u8,
+            ],
+        };
+
+        let sw_w = 26;
         let sw_h = 22;
-        let sy = py + (PALETTE_BAR_H - sw_h) / 2;
         let bw_buf = self.backbuffer.width;
         let bh_buf = self.backbuffer.height;
         let max_sx = w - 156;
@@ -2095,7 +2603,7 @@ impl AppState {
             }
             let col_u32 = ((rgb[0] as u32) << 16) | ((rgb[1] as u32) << 8) | (rgb[2] as u32);
             let sr = Rect::new(sx, sy, sw_w, sw_h);
-            let active = enabled && self.fill_color == rgb;
+            let active = enabled && active_rgb == rgb;
             let hovered = enabled && hover == Some(*next_id);
             {
                 let buf = self.backbuffer.pixels_mut();
@@ -2112,7 +2620,7 @@ impl AppState {
             self.hits.push(HitItem {
                 id: *next_id,
                 rect: sr,
-                action: HitAction::SelectFillColor(rgb),
+                action: HitAction::SelectPaletteColor(rgb),
                 enabled,
                 cursor: if enabled { IDC_HAND } else { IDC_ARROW },
             });
@@ -2128,7 +2636,7 @@ impl AppState {
         let mem_dc = self.backbuffer.mem_dc;
         let rx = self.client_w - self.panel_width + 12;
         let pw = self.panel_width - 24;
-        let mut y = HEADER_H + 8;
+        let mut y = self.body_top() + 8;
 
         let panel_title = if self.selected_regions.len() > 1 {
             format!("Выбрано областей: {}", self.selected_regions.len())
@@ -2244,15 +2752,15 @@ impl AppState {
     }
 
     fn paint_pdf_modal(&mut self, next_id: &mut u32, hover: Option<u32>) {
-        let Some(pdf) = &self.pdf_modal else {
+        let Some(pdf) = self.pdf_modal.take() else {
             return;
         };
         let bw = self.backbuffer.width;
         let bh = self.backbuffer.height;
         let mem_dc = self.backbuffer.mem_dc;
 
-        let card_w = 436;
-        let card_h = 266;
+        let card_w = 640;
+        let card_h = 374;
         let cx = (bw - card_w) / 2;
         let cy = (bh - card_h) / 2;
         let card = Rect::new(cx, cy, card_w, card_h);
@@ -2263,37 +2771,78 @@ impl AppState {
         }
 
         let name = pdf.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "PDF".into());
-        draw_text(mem_dc, self.fonts.bold, Rect::new(cx + 16, cy + 14, card_w - 32, 22), &format!("Импорт PDF · {name}"), TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(mem_dc, self.fonts.bold, Rect::new(cx + 16, cy + 14, card_w - 32, 22), &format!("Параметры импорта PDF · {name}"), TEXT, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
 
-        let page_str = format!("Страница {} из {}", pdf.page_1based, pdf.info.page_count);
+        // Two Inkscape-style mode tabs on top
+        let tab_y = cy + 44;
+        let tab_w = 188;
+        self.draw_btn(next_id, hover, Rect::new(cx + 16, tab_y, tab_w, 28), "Вектор (единая кривая)", true, pdf.mode == PdfImportMode::Vector, false, HitAction::PdfMode(PdfImportMode::Vector));
+        self.draw_btn(next_id, hover, Rect::new(cx + 16 + tab_w + 6, tab_y, tab_w + 16, 28), "Растр (сканы и шрифты)", true, pdf.mode == PdfImportMode::Raster, false, HitAction::PdfMode(PdfImportMode::Raster));
+
+        // Left settings/description column
+        let lx = cx + 16;
+        let lw = 368;
+        let ly = tab_y + 42;
+        if pdf.mode == PdfImportMode::Vector {
+            draw_text(
+                mem_dc,
+                self.fonts.regular,
+                Rect::new(lx, ly, lw, 160),
+                "Прямой парсер векторных кривых PDF (Figma, Illustrator, Corel) без растрирования.\n\n• Незамкнутые отрезки автоматически сшиваются.\n• Толщина обводок переводится в замкнутый контур.\n• Пересечения объединяются в единую кривую SVG.\n\nПримечание: текст должен быть переведён в кривые до экспорта PDF (иначе выберите вкладку «Растр»).",
+                TEXT,
+                DT_LEFT | DT_WORDBREAK,
+            );
+        } else {
+            let (w_pt, h_pt) = pdf.info.page_sizes_pt.get(pdf.page_1based.saturating_sub(1)).copied().unwrap_or((595.0, 842.0));
+            let (px_w, px_h) = openvector::pdf_input::pdf_render_dimensions(w_pt, h_pt, pdf.dpi);
+            draw_text(mem_dc, self.fonts.regular, Rect::new(lx, ly, 108, 26), "Качество DPI:", MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            self.draw_btn(next_id, hover, Rect::new(lx + 112, ly, 58, 26), "150", true, pdf.dpi == 150, false, HitAction::PdfDpi(150));
+            self.draw_btn(next_id, hover, Rect::new(lx + 174, ly, 58, 26), "300", true, pdf.dpi == 300, false, HitAction::PdfDpi(300));
+            self.draw_btn(next_id, hover, Rect::new(lx + 236, ly, 58, 26), "600", true, pdf.dpi == 600, false, HitAction::PdfDpi(600));
+            self.draw_btn(next_id, hover, Rect::new(lx + 298, ly, 66, 26), "1200", true, pdf.dpi == 1200, false, HitAction::PdfDpi(1200));
+            draw_text(mem_dc, self.fonts.small, Rect::new(lx, ly + 36, lw, 20), &format!("Итоговый растр: {px_w} × {px_h} пикс."), MUTED, DT_LEFT | DT_SINGLELINE);
+            draw_text(
+                mem_dc,
+                self.fonts.small,
+                Rect::new(lx, ly + 62, lw, 96),
+                "Растрирование страницы через системный движок Windows и последующая трассировка Potrace. Подходит для сканированных документов и PDF со шрифтами не в кривых.",
+                MUTED,
+                DT_LEFT | DT_WORDBREAK,
+            );
+        }
+
+        // Right column: page preview box + `< 1 / N >` pagination like Inkscape
+        let px = cx + card_w - 224;
+        let py_box = tab_y + 2;
+        let pbox = Rect::new(px, py_box, 206, 224);
+        {
+            let buf = self.backbuffer.pixels_mut();
+            rounded_rect(buf, bw, bh, pbox, 4.0, SURFACE, Some(CONTROL_BORDER));
+        }
+        if let Some((pw_img, ph_img, ref pbgra)) = pdf.preview {
+            let pad = 8;
+            let avail_w = (pbox.w - pad * 2).max(16) as f64;
+            let avail_h = (pbox.h - pad * 2).max(16) as f64;
+            let scale = (avail_w / pw_img.max(1) as f64).min(avail_h / ph_img.max(1) as f64);
+            let dw = (pw_img as f64 * scale).round().max(1.0) as i32;
+            let dh = (ph_img as f64 * scale).round().max(1.0) as i32;
+            let dx = pbox.x + (pbox.w - dw) / 2;
+            let dy = pbox.y + (pbox.h - dh) / 2;
+            blit_bgra_image(mem_dc, pbox, dx, dy, dw, dh, pw_img as i32, ph_img as i32, pbgra);
+        } else {
+            draw_text(mem_dc, self.fonts.small, pbox, "Загрузка превью…", MUTED, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+
+        let nav_y = py_box + pbox.h + 10;
         let page = pdf.page_1based;
         let total = pdf.info.page_count;
-        let dpi = pdf.dpi;
-        let (w_pt, h_pt) = pdf.info.page_sizes_pt.get(page.saturating_sub(1)).copied().unwrap_or((595.0, 842.0));
-        let (px_w, px_h) = openvector::pdf_input::pdf_render_dimensions(w_pt, h_pt, dpi);
-
-        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 50, 180, 26), &page_str, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 86, cy + 50, 32, 26), "-", page > 1, false, false, HitAction::PdfPageDelta(-1));
-        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 48, cy + 50, 32, 26), "+", page < total, false, false, HitAction::PdfPageDelta(1));
-
-        draw_text(mem_dc, self.fonts.regular, Rect::new(cx + 16, cy + 90, 110, 26), "Качество DPI:", MUTED, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        self.draw_btn(next_id, hover, Rect::new(cx + 132, cy + 90, 64, 26), "150", true, dpi == 150, false, HitAction::PdfDpi(150));
-        self.draw_btn(next_id, hover, Rect::new(cx + 202, cy + 90, 64, 26), "300", true, dpi == 300, false, HitAction::PdfDpi(300));
-        self.draw_btn(next_id, hover, Rect::new(cx + 272, cy + 90, 64, 26), "600", true, dpi == 600, false, HitAction::PdfDpi(600));
-        self.draw_btn(next_id, hover, Rect::new(cx + 342, cy + 90, 78, 26), "1200", true, dpi == 1200, false, HitAction::PdfDpi(1200));
-
-        draw_text(mem_dc, self.fonts.small, Rect::new(cx + 16, cy + 126, card_w - 32, 18), &format!("Итоговый растр: {px_w} × {px_h} пикс."), MUTED, DT_LEFT | DT_SINGLELINE);
-        draw_text(
-            mem_dc,
-            self.fonts.small,
-            Rect::new(cx + 16, cy + 150, card_w - 32, 54),
-            "Любой PDF (пиксельный или векторный с незамкнутыми кривыми и разрозненными элементами) объединяется в единый замкнутый контур SVG. Для тонкого вектора выберите 600–1200 DPI.",
-            MUTED,
-            DT_LEFT | DT_WORDBREAK,
-        );
+        self.draw_btn(next_id, hover, Rect::new(px + 22, nav_y, 34, 26), "<", page > 1, false, false, HitAction::PdfPageDelta(-1));
+        draw_text(mem_dc, self.fonts.regular, Rect::new(px + 60, nav_y, 86, 26), &format!("{page} / {total}"), TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        self.draw_btn(next_id, hover, Rect::new(px + 150, nav_y, 34, 26), ">", page < total, false, false, HitAction::PdfPageDelta(1));
 
         self.draw_btn(next_id, hover, Rect::new(cx + card_w - 220, cy + card_h - 46, 94, 30), "Отмена", true, false, false, HitAction::PdfCancel);
-        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 118, cy + card_h - 46, 102, 30), "Импорт", true, false, true, HitAction::PdfConfirm);
+        self.draw_btn(next_id, hover, Rect::new(cx + card_w - 118, cy + card_h - 46, 102, 30), "OK", true, false, true, HitAction::PdfConfirm);
+        self.pdf_modal = Some(pdf);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2543,11 +3092,24 @@ fn slider_value_from_x(r: Rect, mx: i32, min: i32, max: i32) -> i32 {
     (min as f64 + frac * (max - min) as f64).round() as i32
 }
 
-fn save_file_dialog(hwnd: HWND, title: &str, filter: &str, def_ext: &str, default_name: &str) -> Option<PathBuf> {
+fn save_file_dialog(
+    hwnd: HWND,
+    title: &str,
+    filter: &str,
+    def_ext: &str,
+    default_name: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    let valid_dir = initial_dir.filter(|d| !d.as_os_str().is_empty() && d.is_dir());
+    let prefill = match valid_dir {
+        Some(dir) => dir.join(default_name).to_string_lossy().into_owned(),
+        None => default_name.to_owned(),
+    };
     let mut buf = vec![0u16; 1024];
-    for (i, ch) in default_name.encode_utf16().enumerate().take(buf.len() - 1) {
+    for (i, ch) in prefill.encode_utf16().enumerate().take(buf.len() - 1) {
         buf[i] = ch;
     }
+    let init_dir_w = valid_dir.map(|d| wide(&d.to_string_lossy()));
     let title_w = wide(title);
     let filter_w = wide(filter);
     let ext_w = wide(def_ext);
@@ -2557,6 +3119,7 @@ fn save_file_dialog(hwnd: HWND, title: &str, filter: &str, def_ext: &str, defaul
     ofn.lpstrFilter = filter_w.as_ptr();
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrInitialDir = init_dir_w.as_ref().map_or(std::ptr::null(), |v| v.as_ptr());
     ofn.lpstrTitle = title_w.as_ptr();
     ofn.lpstrDefExt = ext_w.as_ptr();
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
@@ -3250,10 +3813,29 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam
                 let mut buf = vec![0u16; len + 1];
                 unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
                 let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
-                app.open_file(path);
+                app.open_or_focus_file(path);
             }
             unsafe { DragFinish(hdrop) };
             0
+        }
+        WM_COPYDATA => {
+            let cds = unsafe { &*(lparam as *const COPYDATASTRUCT) };
+            if cds.dwData == STARTUP_FILE_COOKIE && !cds.lpData.is_null() && cds.cbData >= 2 {
+                let u16_len = (cds.cbData as usize) / 2;
+                let slice = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, u16_len) };
+                let trimmed = slice.iter().position(|&c| c == 0).map_or(slice, |n| &slice[..n]);
+                let path_str = String::from_utf16_lossy(trimmed);
+                if !path_str.is_empty() {
+                    app.open_or_focus_file(PathBuf::from(path_str));
+                }
+            }
+            unsafe {
+                if IsIconic(hwnd) != 0 {
+                    ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd);
+            }
+            1
         }
         WM_KEYDOWN => {
             let vk = wparam as i32;
@@ -3332,6 +3914,29 @@ pub fn run(initial_input: Option<PathBuf>) -> i32 {
         SetProcessDPIAware();
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = wide("StampVectorWin2D");
+
+        // Single-instance handoff: forward file path to already open window as a new tab.
+        let existing = FindWindowW(class_name.as_ptr(), std::ptr::null());
+        if existing != 0 {
+            if let Some(ref path) = initial_input {
+                let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+                let raw_s = abs.to_string_lossy();
+                let clean_s = raw_s.strip_prefix(r"\\?\").unwrap_or(&raw_s);
+                let path_w = wide(clean_s);
+                let cds = COPYDATASTRUCT {
+                    dwData: STARTUP_FILE_COOKIE,
+                    cbData: (path_w.len() * 2) as DWORD,
+                    lpData: path_w.as_ptr() as *const c_void,
+                };
+                SendMessageW(existing, WM_COPYDATA, 0, &cds as *const COPYDATASTRUCT as LPARAM);
+            }
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            }
+            SetForegroundWindow(existing);
+            return 0;
+        }
+
         let title = wide(&format!("StampVector v{}", env!("CARGO_PKG_VERSION")));
         let icon = LoadIconW(hinstance, 1 as *const u16);
 

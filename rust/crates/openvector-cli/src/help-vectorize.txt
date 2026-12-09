@@ -48,6 +48,7 @@ Automatically convert a PNG, BMP, JPEG, GIF or TIFF image to vector paths.
       --stamp-color <#RRGGBB>      Fill color for SVG/PDF/PNG stamp export (default: #000000).
       --pdf-page <n>               1-based PDF page index (default: 1).
       --pdf-dpi <72..1200>         PDF rasterization DPI (default: 300).
+      --pdf-vector                 Extract vector PDF paths directly into a single compound SVG contour.
   -h, --help            Show this help.
 
 Edit actions: undo, redo, revert, begin, commit, restore-committed, leave,
