@@ -3320,17 +3320,57 @@ fn slider_bounds(key: SliderKey) -> (i32, i32) {
 }
 
 fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut clean = abs.to_string_lossy().into_owned();
     if let Some(stripped) = clean.strip_prefix("\\\\?\\") {
         clean = stripped.to_owned();
     }
-    let op = wide("open");
-    let exe = wide("explorer.exe");
-    let params = wide(&format!("/select,\"{clean}\""));
-    unsafe {
-        ShellExecuteW(0, op.as_ptr(), exe.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+    let Some(parent) = Path::new(&clean).parent().map(|p| p.to_path_buf()) else {
+        return;
+    };
+    let dir_str = parent.to_string_lossy().into_owned();
+
+    std::thread::spawn(move || {
+        let script = r#"
+$ProgressPreference = 'SilentlyContinue'
+$target = $env:SV_REVEAL_TARGET
+$dir = $env:SV_REVEAL_DIR.TrimEnd('\')
+$found = $false
+try {
+    $shell = New-Object -ComObject Shell.Application
+    foreach ($w in $shell.Windows()) {
+        try {
+            $p = $w.Document.Folder.Self.Path
+            if ($p -and ($p.TrimEnd('\') -ieq $dir)) {
+                $found = $true
+                break
+            }
+        } catch {}
     }
+} catch {}
+if (-not $found) {
+    Start-Process explorer.exe -ArgumentList ('/select,"' + $target + '"')
+}
+"#;
+        let launched = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
+            .env("SV_REVEAL_TARGET", &clean)
+            .env("SV_REVEAL_DIR", &dir_str)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !launched {
+            let op = wide("open");
+            let exe = wide("explorer.exe");
+            let params = wide(&format!("/select,\"{clean}\""));
+            unsafe {
+                ShellExecuteW(0, op.as_ptr(), exe.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL);
+            }
+        }
+    });
 }
 
 fn open_url_in_browser(url: &str) {
