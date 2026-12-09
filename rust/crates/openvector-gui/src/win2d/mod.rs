@@ -13,8 +13,9 @@ use openvector::{
     pdf_input::PdfInfo,
     stamp_trace::{
         detect_region_object_center_from_luma, export_stamp_transparent_png_with_color,
-        format_rgb_hex, render_stamp_vector_viewport_bgra, RegionShape, StampRegion,
-        StampTraceOptions, StampVectorOptions, SymmetryMode, DEFAULT_STAMP_COLORS,
+        format_rgb_hex, render_stamp_vector_viewport_bgra,
+        render_stamp_vector_viewport_premul_bgra, RegionShape, StampRegion, StampTraceOptions,
+        StampVectorOptions, SymmetryMode, DEFAULT_STAMP_COLORS,
     },
     svg::{export_stamp_svg, export_stamp_svg_with_color},
     vector_output::VectorOutputInput,
@@ -216,6 +217,17 @@ struct VectorViewportCache {
     bgra: Vec<u8>,
 }
 
+struct OverlayViewportCache {
+    geo_ptr: usize,
+    tint_rgb: [u8; 3],
+    paper_w: i32,
+    paper_h: i32,
+    ox_bits: u64,
+    oy_bits: u64,
+    zoom_bits: u64,
+    bmp: OverlayBitmap,
+}
+
 #[derive(Clone)]
 enum RegionDrawState {
     Rect { pane_idx: usize, x0: i32, y0: i32, x1: i32, y1: i32 },
@@ -353,6 +365,7 @@ struct AppState {
     geometry: Option<Arc<FittedGeometry>>,
     pure_vector_pdf: bool,
     overlay_cache: Option<(Arc<Vec<u8>>, u32, OverlayBitmap)>,
+    overlay_vp_cache: Option<OverlayViewportCache>,
     vector_vp_cache: Option<VectorViewportCache>,
 
     // Tracing parameters
@@ -455,6 +468,7 @@ impl AppState {
             geometry: None,
             pure_vector_pdf: false,
             overlay_cache: None,
+            overlay_vp_cache: None,
             vector_vp_cache: None,
             options,
             vector_options,
@@ -2407,19 +2421,31 @@ impl AppState {
         }
 
         let overlay_mode = self.compare_mode == CompareMode::Overlay;
-        let solid_applied_overlay = overlay_mode
-            && self.vector_applied
-            && (self.overlay_only_vector || (self.overlay_enabled && !self.overlay_only_original && self.overlay_opacity >= 0.995));
         let show_orig = match self.compare_mode {
             CompareMode::SideBySide => pane_idx == 0,
             CompareMode::Toggle => self.toggle_show_original,
-            CompareMode::Overlay => !self.overlay_only_vector && !solid_applied_overlay,
+            CompareMode::Overlay => !self.overlay_only_vector,
+        };
+        let overlay_tint_rgb = if self.vector_applied {
+            self.fill_color
+        } else {
+            [
+                ((self.overlay_color >> 16) & 0xff) as u8,
+                ((self.overlay_color >> 8) & 0xff) as u8,
+                (self.overlay_color & 0xff) as u8,
+            ]
         };
 
         if show_orig {
             blit_bgra_image(mem_dc, vp, px, py, pw, ph, src.display_w as i32, src.display_h as i32, &src.display_bgra);
-        } else if !overlay_mode || solid_applied_overlay {
-            if self.vector_applied && paper.w > 0 && paper.h > 0 {
+        } else {
+            let use_vector_render = if overlay_mode {
+                self.geometry.is_some()
+            } else {
+                self.vector_applied && self.geometry.is_some()
+            };
+            let render_rgb = if overlay_mode { overlay_tint_rgb } else { self.fill_color };
+            if use_vector_render && paper.w > 0 && paper.h > 0 {
                 if let Some(geo) = self.geometry.clone() {
                     let local_ox = self.view.origin_x + vp.x as f64 - paper.x as f64;
                     let local_oy = self.view.origin_y + vp.y as f64 - paper.y as f64;
@@ -2429,7 +2455,7 @@ impl AppState {
                     let zoom_bits = self.view.zoom.to_bits();
                     let cache_hit = self.vector_vp_cache.as_ref().is_some_and(|c| {
                         c.geo_ptr == geo_ptr
-                            && c.fill_color == self.fill_color
+                            && c.fill_color == render_rgb
                             && c.paper_w == paper.w
                             && c.paper_h == paper.h
                             && c.ox_bits == ox_bits
@@ -2446,12 +2472,12 @@ impl AppState {
                             local_ox,
                             local_oy,
                             self.view.zoom,
-                            self.fill_color,
+                            render_rgb,
                         ) {
                             Ok(bgra) => {
                                 self.vector_vp_cache = Some(VectorViewportCache {
                                     geo_ptr,
-                                    fill_color: self.fill_color,
+                                    fill_color: render_rgb,
                                     paper_w: paper.w,
                                     paper_h: paper.h,
                                     ox_bits,
@@ -2468,7 +2494,7 @@ impl AppState {
                     if let Some(c) = &self.vector_vp_cache {
                         blit_bgra_image(mem_dc, vp, paper.x, paper.y, paper.w, paper.h, paper.w, paper.h, &c.bgra);
                     } else {
-                        paint_vector_filled_gdi(mem_dc, paper, local_ox, local_oy, self.view.zoom, &geo, self.fill_color);
+                        paint_vector_filled_gdi(mem_dc, paper, local_ox, local_oy, self.view.zoom, &geo, render_rgb);
                     }
                 }
             } else if let Some(res) = &self.result_bgra {
@@ -2478,9 +2504,60 @@ impl AppState {
             }
         }
 
-        if overlay_mode && self.overlay_enabled && !self.overlay_only_original && !solid_applied_overlay {
-            if let Some((_, _, ref overlay_bmp)) = self.overlay_cache {
-                blend_overlay_image(mem_dc, vp, px, py, pw, ph, overlay_bmp, self.overlay_opacity);
+        if overlay_mode && self.overlay_enabled && !self.overlay_only_original && !self.overlay_only_vector {
+            let mut blended_vector = false;
+            if paper.w > 0 && paper.h > 0 {
+                if let Some(geo) = self.geometry.clone() {
+                    let local_ox = self.view.origin_x + vp.x as f64 - paper.x as f64;
+                    let local_oy = self.view.origin_y + vp.y as f64 - paper.y as f64;
+                    let geo_ptr = Arc::as_ptr(&geo) as usize;
+                    let ox_bits = local_ox.to_bits();
+                    let oy_bits = local_oy.to_bits();
+                    let zoom_bits = self.view.zoom.to_bits();
+                    let cache_hit = self.overlay_vp_cache.as_ref().is_some_and(|c| {
+                        c.geo_ptr == geo_ptr
+                            && c.tint_rgb == overlay_tint_rgb
+                            && c.paper_w == paper.w
+                            && c.paper_h == paper.h
+                            && c.ox_bits == ox_bits
+                            && c.oy_bits == oy_bits
+                            && c.zoom_bits == zoom_bits
+                    });
+                    if !cache_hit {
+                        self.overlay_vp_cache = render_stamp_vector_viewport_premul_bgra(
+                            src.width,
+                            src.height,
+                            &geo,
+                            paper.w as usize,
+                            paper.h as usize,
+                            local_ox,
+                            local_oy,
+                            self.view.zoom,
+                            overlay_tint_rgb,
+                        )
+                        .ok()
+                        .and_then(|bgra| OverlayBitmap::from_premul_bgra(mem_dc, paper.w as usize, paper.h as usize, &bgra))
+                        .map(|bmp| OverlayViewportCache {
+                            geo_ptr,
+                            tint_rgb: overlay_tint_rgb,
+                            paper_w: paper.w,
+                            paper_h: paper.h,
+                            ox_bits,
+                            oy_bits,
+                            zoom_bits,
+                            bmp,
+                        });
+                    }
+                    if let Some(c) = &self.overlay_vp_cache {
+                        blend_overlay_image(mem_dc, vp, paper.x, paper.y, paper.w, paper.h, &c.bmp, self.overlay_opacity);
+                        blended_vector = true;
+                    }
+                }
+            }
+            if !blended_vector {
+                if let Some((_, _, ref overlay_bmp)) = self.overlay_cache {
+                    blend_overlay_image(mem_dc, vp, px, py, pw, ph, overlay_bmp, self.overlay_opacity);
+                }
             }
         }
 
@@ -2738,7 +2815,7 @@ impl AppState {
             self.draw_btn(next_id, hover, Rect::new(x + hw + 6, y, hw, 25), "Вектор", true, self.overlay_only_vector, false, HitAction::ToggleOverlayOnlyVector);
             y += 30;
             let pct_str = format!("{:.0}%", self.overlay_opacity * 100.0);
-            y = self.draw_slider(next_id, hover, x, y, pw, "Прозрачность", &pct_str, SliderKey::OverlayOpacity, 0, 100, 10);
+            y = self.draw_slider(next_id, hover, x, y, pw, "Непрозрачность", &pct_str, SliderKey::OverlayOpacity, 0, 100, 10);
         }
 
         y += 6;

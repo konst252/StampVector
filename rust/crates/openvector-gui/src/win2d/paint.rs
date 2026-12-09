@@ -194,6 +194,48 @@ impl OverlayBitmap {
             })
         }
     }
+
+    pub fn from_premul_bgra(screen_dc: HDC, width: usize, height: usize, premul_bgra: &[u8]) -> Option<Self> {
+        if width == 0 || height == 0 || premul_bgra.len() != width * height * 4 {
+            return None;
+        }
+        unsafe {
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc == 0 {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width as i32,
+                    biHeight: -(height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                bmiColors: [0],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, 0, 0);
+            if dib == 0 || bits.is_null() {
+                if dib != 0 {
+                    DeleteObject(dib);
+                }
+                DeleteDC(mem_dc);
+                return None;
+            }
+            let old_bmp = SelectObject(mem_dc, dib);
+            std::ptr::copy_nonoverlapping(premul_bgra.as_ptr(), bits as *mut u8, premul_bgra.len());
+            Some(Self {
+                width: width as i32,
+                height: height as i32,
+                mem_dc,
+                dib,
+                old_bmp,
+            })
+        }
+    }
 }
 
 impl Drop for OverlayBitmap {

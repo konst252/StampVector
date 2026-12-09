@@ -1483,6 +1483,59 @@ pub fn render_stamp_vector_viewport_bgra(
     zoom: f64,
     fill_rgb: [u8; 3],
 ) -> Result<Vec<u8>, String> {
+    render_stamp_vector_viewport_inner(
+        src_width,
+        src_height,
+        geometry,
+        out_w,
+        out_h,
+        transform_ox,
+        transform_oy,
+        zoom,
+        fill_rgb,
+        false,
+    )
+}
+
+/// Render traced stamp vector geometry at the zoomed viewport crop with transparent background (`premultiplied` BGRA).
+pub fn render_stamp_vector_viewport_premul_bgra(
+    src_width: usize,
+    src_height: usize,
+    geometry: &FittedGeometry,
+    out_w: usize,
+    out_h: usize,
+    transform_ox: f64,
+    transform_oy: f64,
+    zoom: f64,
+    fill_rgb: [u8; 3],
+) -> Result<Vec<u8>, String> {
+    render_stamp_vector_viewport_inner(
+        src_width,
+        src_height,
+        geometry,
+        out_w,
+        out_h,
+        transform_ox,
+        transform_oy,
+        zoom,
+        fill_rgb,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_stamp_vector_viewport_inner(
+    src_width: usize,
+    src_height: usize,
+    geometry: &FittedGeometry,
+    out_w: usize,
+    out_h: usize,
+    transform_ox: f64,
+    transform_oy: f64,
+    zoom: f64,
+    fill_rgb: [u8; 3],
+    transparent_bg: bool,
+) -> Result<Vec<u8>, String> {
     if out_w == 0 || out_h == 0 {
         return Ok(Vec::new());
     }
@@ -1539,8 +1592,8 @@ pub fn render_stamp_vector_viewport_bgra(
     let rendered = rasterize_paths(&RasterInput {
         width: out_w as i64,
         height: out_h as i64,
-        has_alpha: false,
-        background: Some([255, 255, 255, 255]),
+        has_alpha: transparent_bg,
+        background: Some(if transparent_bg { [0, 0, 0, 0] } else { [255, 255, 255, 255] }),
         transform: [zoom, zoom, transform_ox, transform_oy],
         paths: &visible_paths,
     })
